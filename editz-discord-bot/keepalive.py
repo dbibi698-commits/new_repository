@@ -66,6 +66,25 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "dave_group_members": [], "dave_last_error": "",
            "dave_ratchet_refreshes": 0, "dave_unencrypted_ok": 0,
            "dave_missing_decryptors": [], "dave_ssrc_to_id": {},
+           # DAVE decrypt-fail breakdown (voice_chat DaveAwareDecryptor).
+           "dave_fail_not_ready": 0, "dave_fail_unknown_ssrc": 0,
+           "dave_fail_decrypt": 0,
+           # Turn-discard diagnostics (voice_chat ListenSink).
+           "turns_discarded_short": 0, "turns_discarded_silence": 0,
+           "last_discard_peak": 0, "last_discard_seconds": 0.0,
+           # DAVE handshake patch counts (voice_chat _HANDSHAKE_STATS).
+           "dave_prepare_calls": 0, "dave_prepare_ok": 0,
+           "dave_execute_calls": 0, "dave_execute_ok": 0,
+           # Voice-WS observer (voice_chat _install_dave_ws_observer).
+           "dave_ws_ready": 0, "dave_ws_session_desc": 0,
+           "dave_ws_prepare_transition": 0, "dave_ws_execute_transition": 0,
+           "dave_ws_prepare_epoch": 0, "dave_ws_mls_proposals": 0,
+           "dave_ws_mls_proposals_error": 0, "dave_ws_mls_commit": 0,
+           "dave_ws_mls_commit_error": 0, "dave_ws_mls_welcome": 0,
+           "dave_ws_mls_welcome_error": 0, "dave_ws_mls_external_sender": 0,
+           "dave_ws_last_error": "",
+           # Stuck-session re-init (voice_chat _reconcile_dave_session).
+           "dave_reinit_calls": 0, "dave_reinit_ok": 0,
            # Per-agent bots (voice_hub aggregate_agent_status): one
            # entry per agent key with token/voice/counter truth.
            "agents": {},

@@ -1965,6 +1965,12 @@ check("keepalive _status accepts the new dave fields",
       and _KA._status["dave_classic_ok"] == 3
       and _KA._status["dave_rtcp_fail"] == 0
       and _KA._status["dave_decryptor"] is True)
+# Regression (2026-12-04): new counters were silently dropped from
+# /health because set_status() only accepts keys already in _status.
+# Every voice counter must exist in keepalive._status.
+_missing_ka = [k for k in VC._ZERO_COUNTERS if k not in _KA._status]
+check("keepalive _status contains every voice counter",
+      _missing_ka == [])
 
 # ---------------------------------------------------------------- agent keys count
 print("== agent keys count ==")
