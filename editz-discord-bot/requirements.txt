@@ -8,3 +8,11 @@ imageio-ffmpeg>=0.5
 # Edge TTS (Microsoft, free, no key) — the speaking fallback when the
 # shared-project Gemini TTS quota 429s on every model (see edge_tts_fallback.py).
 edge-tts>=6.1
+# yt-dlp — CC-licensed YouTube downloads for !reuse (permission-checked
+# only; never standard-license, never Instagram). Shells out to the
+# yt-dlp binary installed by this package.
+yt-dlp>=2024.1
+# websockets — Gemini Live streaming voice (livevoice.py, prepare-only,
+# behind LIVE_VOICE=1). Imported lazily inside connect() only, so the
+# bot runs fine without it; listed here so the deploy has it ready.
+websockets>=12

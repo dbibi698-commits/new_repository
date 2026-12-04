@@ -51,6 +51,7 @@ import io
 import os
 import re
 import requests
+import secrets
 import time
 
 import discord
@@ -65,6 +66,32 @@ import scheduler
 import social
 import voice_chat
 import voice_hub
+
+# --- SURPRISE-A: imports ---
+# Live web brain + memory + work log + trend radar (Part A).
+import webbrain
+import worklog
+import trendradar
+from memory import Memory
+
+_SURPRISE_MEMORY = Memory("memory.json")
+_SURPRISE_NICHE = os.environ.get("NICHE", "").strip()
+_SURPRISE_COMPETITORS = [c.strip() for c in
+                         os.environ.get("COMPETITOR_CHANNEL_IDS", "").split(",")
+                         if c.strip()]
+
+# --- SURPRISE-B: imports ---
+# Auto-post + reuse + repurpose + boss mode + DM funnels + stock +
+# cross-post + live voice (prepare-only, flag OFF by default).
+import autopost
+import bossmode
+import crosspost
+import dmfunnels
+import livevoice
+import repurpose
+import reuse
+import stock
+import videomaker  # !repurpose probes the real video duration with it
 
 # ---------------------------------------------------------------- config
 
@@ -86,6 +113,14 @@ _load_dotenv()
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0") or 0)
 COOLDOWN_SECONDS = 8  # per user, between agent replies
+
+# --- SURPRISE-B: state ---
+AUTOPOST_STATE_PATH = "autopost.json"
+REUSE_LOG_PATH = "reuse-decisions.jsonl"
+DM_FUNNELS = []  # list[dmfunnels.KeywordFunnel] — restart-e khali hoy;
+                 # funnel gulo pore JSON file-e save kora jabe.
+PENDING_REUSE = {}  # entry_id -> {"video_id", "permission", "title"}
+                    # !upload-er PENDING_UPLOADS-er moto, 10 min expiry.
 
 # ---------------------------------------------------------------- intents
 # Privileged gateway intents (members + message_content) must be enabled in
@@ -827,6 +862,11 @@ async def cmd_reel(ctx, *, topic: str = ""):
         await asyncio.sleep(0.5)
     await ctx.send("✅ Reel ready! Uporer 6-ta step check kore post koro. "
                    "(Auto-post hoy na — post tumi korbe.)")
+    # SURPRISE-A: daily work log — only real completed work.
+    try:
+        worklog.log_work("dm", f"reel chain: {topic}", "6 steps done")
+    except Exception:
+        pass
 
 
 @bot.command(name="viral")
@@ -980,6 +1020,14 @@ async def cmd_upload(ctx, *, args: str = ""):
                        for p in entry["platforms"]]
         summary = social.format_upload_results(results)
         await ctx.send(f"**Upload result — {entry['title']}**\n{summary}")
+        # SURPRISE-A: daily work log — only real completed work.
+        try:
+            worklog.log_work(
+                "dm", f"upload {entry['title']} → "
+                f"{', '.join(entry['platforms'])}",
+                (summary.splitlines()[0][:120] if summary else "done"))
+        except Exception:
+            pass
         try:
             await dm_boss(ctx.author,
                           f"📤 Upload done — {entry['title']}:\n{summary}",
@@ -1028,6 +1076,24 @@ async def cmd_upload(ctx, *, args: str = ""):
         package = ""
     tags = _extract_tags(package)
     description = package.strip()[:5000]
+    # --- SURPRISE-B: platform-tuned packages (crosspost) ---
+    # YouTube gets the full tuned description; Instagram/Facebook keep
+    # theirs in the entry for the preview. A tune failure falls back
+    # to the shared package — never blocks the upload prep.
+    packages = {}
+    try:
+        def _tune_generate(prompt):
+            return generate_text(prompt, BY_KEY["script"].system,
+                                 agent_key="script")
+        packages, _missing = await asyncio.to_thread(
+            crosspost.tune_package, parsed["title"], description, tags,
+            _tune_generate)
+    except Exception as exc:
+        print(f"[upload] tune_package failed ({exc}) — shared package")
+        packages = {}
+    if "youtube" in parsed["platforms"] and packages.get("youtube"):
+        description = packages["youtube"].get("description") or description
+        tags = packages["youtube"].get("hashtags") or tags
     entry_id = os.urandom(4).hex()
     _pending_uploads[entry_id] = {
         "user_id": ctx.author.id,
@@ -1037,6 +1103,7 @@ async def cmd_upload(ctx, *, args: str = ""):
         "title": parsed["title"],
         "description": description,
         "tags": tags,
+        "packages": packages,
         "video_bytes": video_bytes,
         "filename": video.filename or "video.mp4",
         "content_type": video.content_type or "video/mp4",
@@ -1044,13 +1111,18 @@ async def cmd_upload(ctx, *, args: str = ""):
     }
     plat_names = ", ".join(social.DISPLAY[p] for p in parsed["platforms"])
     preview = description[:500] + ("…" if len(description) > 500 else "")
+    tuned_line = ""
+    if packages.get("instagram") and "instagram" in parsed["platforms"]:
+        _ig = packages["instagram"].get("description", "")[:200]
+        tuned_line = f"\nIG caption (tuned): {_ig}"
     await ctx.send(
         f"📤 **Upload ready to confirm** (id: `{entry_id}`)\n"
         f"Platform: {plat_names}\n"
         f"Title: {parsed['title']}\n"
         f"File: {video.filename or 'video'} "
         f"({len(video_bytes) // 1024} KB)\n"
-        f"Description/tags:\n{preview if preview else '(title only)'}\n\n"
+        f"Description/tags:\n{preview if preview else '(title only)'}"
+        f"{tuned_line}\n\n"
         f"Confirm korte likho: `!upload confirm {entry_id}`\n"
         f"Cancel korte: `!upload cancel {entry_id}` (10 min-er modhye)")
 
@@ -1060,6 +1132,99 @@ async def cmd_upload(ctx, *, args: str = ""):
 def _is_owner(ctx):
     """Server owner only (same gate as !crosstest)."""
     return ctx.guild is not None and ctx.author.id == ctx.guild.owner_id
+
+
+# --- SURPRISE-A: helpers ---
+def _surprise_is_work_question(transcript):
+    """User ki jante chaiche agent-ta ki kaj koreche? (Roman-Banglish)."""
+    text = (transcript or "").lower()
+    return bool(re.search(
+        r"ki\s+kaj|kaj\s+(korecho|korle|korechis|korcho)|"
+        r"tumi\s+ki\s+(korecho|korle)|tomar\s+kaj|aaj\s+(ki\s+)?kaj|"
+        r"what\s+(did|have)\s+you\s+(do|done)|what\s+work",
+        text))
+
+
+def _surprise_handle_work_question(transcript, agent_key):
+    """Work-question-er uttor BANGLA-e, sudhu log kora kaj diye."""
+    try:
+        items, _counts = worklog.today(agent=agent_key)
+    except Exception as exc:
+        return (f"⚠️ Ajker kaj-er log dekhte parlam na ({exc}) — "
+                "ektu pore abar bolo.")
+    if not items:
+        return ("Aaj ami ekhono kono kaj log kori ni — kichu korle "
+                "ekhane dekhabe. Ki kaj korabo bolo!")
+    lines = ["Aaj ami ei kaj-gulo korechi:"]
+    for item in items:
+        time_part = (item.get("time_ist", "") or "")[11:16] or "??:??"
+        lines.append(f"• {time_part} — {item.get('what', '')} "
+                     f"→ {item.get('result', '')}")
+    return "\n".join(lines)
+
+
+def _surprise_parse_scores(args):
+    """!viralscore arg theke trend=/hook=/novelty= poro.
+
+    Returns (idea, trend, hook, novelty, used_defaults).
+    Default 5 kore — ar default use hole seta ROUGH bole flag hoy.
+    """
+    text = (args or "").strip()
+    vals = {}
+    for key in ("trend", "hook", "novelty"):
+        m = re.search(rf"(?i)\b{key}\s*=\s*(\d+(?:\.\d+)?)", text)
+        if m:
+            vals[key] = float(m.group(1))
+            text = text[:m.start()] + text[m.end():]
+    idea = re.sub(r"\s+", " ", text).strip(" ,-")
+    used_defaults = [k for k in ("trend", "hook", "novelty")
+                     if k not in vals]
+    return (idea,
+            vals.get("trend", 5), vals.get("hook", 5),
+            vals.get("novelty", 5), used_defaults)
+
+
+def _surprise_competitor_latest(channel_id):
+    """Ekta competitor channel-er latest video (YouTube API).
+
+    Returns {"video_id", "title", "views"} — fail korle raise
+    (caller trendradar.check_competitors warning alert banay).
+    """
+    token = social.refresh_youtube_token()
+    url = ("https://www.googleapis.com/youtube/v3/search"
+           f"?part=snippet&channelId={channel_id}&order=date"
+           "&maxResults=1&type=video")
+    resp = requests.get(url, headers={"Authorization": f"Bearer {token}"},
+                        timeout=30)
+    if resp.status_code != 200:
+        raise RuntimeError(f"YouTube API HTTP {resp.status_code}")
+    items = resp.json().get("items", [])
+    if not items:
+        return None
+    video_id = items[0]["id"].get("videoId", "")
+    title = items[0]["snippet"].get("title", "")
+    resp2 = requests.get(
+        "https://www.googleapis.com/youtube/v3/videos"
+        f"?part=statistics&id={video_id}",
+        headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    views = 0
+    if resp2.status_code == 200:
+        vitems = resp2.json().get("items", [])
+        if vitems:
+            views = int(vitems[0].get("statistics", {})
+                        .get("viewCount", 0) or 0)
+    return {"video_id": video_id, "title": title, "views": views}
+
+
+# --- SURPRISE-B: _yt_videos_list helper ---
+def _yt_videos_list(video_id):
+    """YouTube videos.list (snippet,status) — ekta video-r jonno.
+
+    Thin alias: the real fetch lives in social.fetch_youtube_video_meta
+    (Surprise-B integration moved it there so !ytedit reuses it too).
+    Returns videos.list-er reply dict. Raises social.UploadError.
+    """
+    return social.fetch_youtube_video_meta(video_id)
 
 
 def _resolve_video_id(video_id):
@@ -1439,6 +1604,449 @@ async def ig_poller_loop(bot):
         await asyncio.sleep(IG_POLLER_INTERVAL)
 
 
+# ---------------------------------------------------------------- Surprise Brain commands (Part A + B)
+
+# --- SURPRISE-A: today ---
+@bot.command(name="today")
+async def cmd_today(ctx, *, agent: str = ""):
+    """Aj agent-ra ki kaj korlo — sudhu log kora kaj. (Sobar jonno khola.)"""
+    agent_key = (agent or "").strip().lower() or None
+    try:
+        items, counts = await asyncio.to_thread(worklog.today,
+                                                agent_key)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Ajker log dekhte parlam na ({exc}).")
+        return
+    if not items:
+        who = f"{agent_key} — " if agent_key else ""
+        await ctx.send(f"📋 Aj {who}kono kaj log kora hoy ni. Log-e ja "
+                       "nei, ta ami 'korechi' bolbo na.")
+        return
+    lines = ["📋 **Ajker kaj:**"]
+    for item in items:
+        time_part = (item.get("time_ist", "") or "")[11:16] or "??:??"
+        lines.append(f"• {time_part} — {item.get('agent', '')}: "
+                     f"{item.get('what', '')} "
+                     f"→ {item.get('result', '')}")
+    lines.append(" | ".join(f"{a}: {c}-ta" for a, c in counts.items()))
+    await ctx.send("\n".join(lines)[:1900])
+
+
+# --- SURPRISE-A: report ---
+@bot.command(name="report")
+async def cmd_report(ctx, *, args: str = ""):
+    """Ek din-er report: `!report <agent> [YYYY-MM-DD]`. (Sobar jonno khola.)"""
+    parts = (args or "").split()
+    if not parts:
+        await ctx.send("Usage: `!report <agent> [YYYY-MM-DD]` — jemon: "
+                       "`!report research 2026-12-04`")
+        return
+    agent_key = parts[0].lower()
+    date_str = parts[1] if len(parts) > 1 else None
+    if date_str is None:
+        from datetime import datetime as _dt
+        date_str = _dt.now(worklog.IST).strftime("%Y-%m-%d")
+    try:
+        text, _items = await asyncio.to_thread(worklog.report,
+                                               agent_key, date_str)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Report ante parlam na ({exc}).")
+        return
+    await ctx.send(text[:1900])
+
+
+# --- SURPRISE-A: viralscore ---
+@bot.command(name="viralscore")
+async def cmd_viralscore(ctx, *, args: str = ""):
+    """Idea-r viral score 0-100: `!viralscore <idea> [trend=8 hook=7 novelty=6]`.
+
+    (Sobar jonno khola.) trend/hook/novelty na dile 5 kore dhora hoy —
+    seta ROUGH estimate, asol value dile score bodlabe.
+    """
+    idea, trend, hook, novelty, used_defaults = \
+        _surprise_parse_scores(args or "")
+    if not idea:
+        await ctx.send("Idea dao — jemon: "
+                       "`!viralscore fitness myth trend=8 hook=7 novelty=6`")
+        return
+    score, reasons = trendradar.viral_score(idea, trend, hook, novelty)
+    lines = [f"📊 **Viral score — {idea}: {score}/100**"]
+    lines.extend(f"• {r}" for r in reasons)
+    if used_defaults:
+        lines.append("⚠️ Rough estimate — " +
+                     ", ".join(used_defaults) +
+                     " default 5 diyechi; asol value dile score bodlabe. "
+                     "Jemon: `!viralscore " + idea + " trend=8 hook=7 novelty=6`")
+    await ctx.send("\n".join(lines)[:1900])
+
+
+# --- SURPRISE-A: radar ---
+@bot.command(name="radar")
+async def cmd_radar(ctx, *, niche: str = ""):
+    """Sokaler trend radar — top 5 (YouTube Trending + web). (Owner only:
+    YouTube API quota + Gemini khoroch hoy.)"""
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can run the radar")
+        return
+    niche = (niche or "").strip() or _SURPRISE_NICHE
+    if not niche:
+        await ctx.send("Niche dao — jemon: `!radar fitness`")
+        return
+    await ctx.send("🔥 Morning radar dekhchi… ⏳")
+    try:
+        trending = await asyncio.to_thread(
+            social.fetch_youtube_trending_in, 10)
+    except Exception as exc:
+        print(f"[radar] trending fetch failed: {exc}")
+        trending = []
+    try:
+        web_items, reason = await asyncio.to_thread(
+            webbrain.web_search, f"{niche} trending reels", 5)
+        if reason:
+            print(f"[radar] web search: {reason}")
+            web_items = []
+    except Exception as exc:
+        print(f"[radar] web search failed: {exc}")
+        web_items = []
+    text = trendradar.morning_radar(trending, web_items, niche)
+    await ctx.send(text[:1900])
+
+
+# --- SURPRISE-A: competitors ---
+@bot.command(name="competitors")
+async def cmd_competitors(ctx):
+    """Competitor channel-ra viral gele alert. (Owner only: YouTube API
+    quota khoroch hoy.) Channel id COMPETITOR_CHANNEL_IDS env var-e dao
+    (comma-separated)."""
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can check competitors")
+        return
+    if not _SURPRISE_COMPETITORS:
+        await ctx.send("⚠️ Kono competitor channel set kora nei — "
+                       "COMPETITOR_CHANNEL_IDS env var-e channel id dao "
+                       "(comma-separated).")
+        return
+    await ctx.send("👀 Competitor check korchi… ⏳")
+    try:
+        alerts = await asyncio.to_thread(
+            trendradar.check_competitors, _SURPRISE_COMPETITORS,
+            _surprise_competitor_latest, _SURPRISE_MEMORY)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Competitor check holo na ({exc}).")
+        return
+    if not alerts:
+        await ctx.send("✅ Competitor-ra aj shanto — karo video baseline-er "
+                       "2x-er beshi views pay ni.")
+        return
+    await ctx.send("\n".join(alerts)[:1900])
+
+
+# --- SURPRISE-A: calendar ---
+@bot.command(name="calendar")
+async def cmd_calendar(ctx, *, niche: str = ""):
+    """7 din-er content calendar (Research Agent). (Owner only: Gemini
+    khoroch hoy.) Week-start Monday onujayi memory-te cache thake — eki
+    week-e abar chaile notun kore banabe na."""
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can make the calendar")
+        return
+    niche = (niche or "").strip() or _SURPRISE_NICHE
+    if not niche:
+        await ctx.send("Niche dao — jemon: `!calendar fitness`")
+        return
+    week_key = f"calendar_{trendradar._next_monday().isoformat()}_{niche}"
+    cached = _SURPRISE_MEMORY.get_pref(week_key)
+    if isinstance(cached, dict) and cached.get("text"):
+        await ctx.send(cached["text"][:1900] +
+                       "\n_(ei week-er cached calendar)_")
+        return
+    await ctx.send("📅 Week calendar banacchi… ⏳")
+
+    def _generate(niche_text):
+        prompt = (
+            "7 din-er content calendar banaw (JSON list, sudhu JSON): "
+            "prottek row {\"day\": \"Monday\", \"topic\": ..., "
+            "\"format\": ..., \"hook\": ...}. Niche: " + niche_text)
+        text, _model = generate_text(prompt, BY_KEY["research"].system,
+                                     agent_key="research")
+        import json as _json
+        return _json.loads(text.strip().strip("```json").strip("```").strip())
+
+    try:
+        plan, reason = await asyncio.to_thread(trendradar.plan_week,
+                                               niche, _generate)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Calendar banate parlam na ({exc}).")
+        return
+    if not plan:
+        await ctx.send(f"⚠️ Calendar holo na — {reason}")
+        return
+    text = trendradar.format_week_plan(plan, niche)
+    _SURPRISE_MEMORY.set_pref(week_key, {"text": text})
+    await ctx.send(text[:1900])
+
+
+# --- SURPRISE-B: !autopost ---
+@bot.command(name="autopost")
+async def cmd_autopost(ctx, *, args: str = ""):
+    """`!autopost on|off|status` (owner only).
+
+    Auto-post SUDHU bot-er nijer banano ORIGINAL video ba
+    permission-checked + EDIT kora CC video — third-party raw
+    content kokhono na. Daily cap 5. Default OFF.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can change autopost")
+        return
+    low = (args or "").strip().lower()
+    if low == "on":
+        autopost.enable_autopost(AUTOPOST_STATE_PATH)
+        await ctx.send("🤖 Auto-post ON holo — dine max 5-ta, shudhu "
+                       "bot-er nijer banano / permission-checked CC video.")
+    elif low == "off":
+        # KILL-SWITCH — off korlei ar kono auto-post hobe na.
+        autopost.disable_autopost(AUTOPOST_STATE_PATH)
+        await ctx.send("⛔ Auto-post OFF holo (kill-switch).")
+    else:  # status (ba khali)
+        state = autopost.load_state(AUTOPOST_STATE_PATH)
+        await ctx.send(autopost.format_status(state))
+
+
+# --- SURPRISE-B: !reuse ---
+@bot.command(name="reuse")
+async def cmd_reuse(ctx, *, args: str = ""):
+    """`!reuse <youtube-video-id-or-url>` (owner only).
+
+    Permission check kore: Creative Commons holei download + edit-er
+    prostuti; standard license hole SKIP. Instagram kokhono na.
+    Download-er age `!reuseconfirm <id>` lagbe — raw copy kokhono
+    re-post hobe na, age edit (cuts/captions/voiceover/thumbnail).
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can reuse videos")
+        return
+    text = (args or "").strip()
+    if not text:
+        await ctx.send("`!reuse <youtube-video-id-or-url>` likho — "
+                       "shudhu Creative Commons video re-use kora jay.")
+        return
+    if "instagram.com" in text.lower() or "instagr.am" in text.lower():
+        await ctx.send(reuse.refuse_instagram())
+        return
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([\w-]{11})", text)
+    video_id = m.group(1) if m else text.split()[0]
+    try:
+        permission = reuse.check_permission(video_id, _yt_videos_list)
+    except Exception as exc:
+        await ctx.send(f"❌ License check korte parlam na ({exc}) — skip.")
+        return
+    reuse.log_decision(video_id, {
+        "license": permission.get("license", ""),
+        "downloaded": False,
+        "why": permission.get("reason", ""),
+    }, log_path=REUSE_LOG_PATH)
+    if not permission.get("allowed"):
+        await ctx.send(f"⛔ Re-use kora jabe na: {permission['reason']}")
+        return
+    entry_id = secrets.token_hex(4)
+    PENDING_REUSE[entry_id] = {
+        "video_id": video_id, "permission": permission,
+        "title": permission.get("creator_name", ""),
+        "created_at": time.time(),
+    }
+    await ctx.send(
+        f"✅ CC permission ache ({permission['license']}) — "
+        f"creator: {permission.get('creator_name', '')}\n"
+        f"Attribution lagbe:\n{reuse.build_attribution(permission)}\n\n"
+        f"Download + edit korte: `!reuseconfirm {entry_id}`\n"
+        "Raw copy kokhono post hobe na — age cuts/captions/voiceover "
+        "diye edit kora hobe.")
+
+
+# --- SURPRISE-B: !reuseconfirm ---
+@bot.command(name="reuseconfirm")
+async def cmd_reuseconfirm(ctx, *, args: str = ""):
+    """`!reuseconfirm <id>` — CC video download + edit-er jonno ready koro."""
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can confirm reuse")
+        return
+    entry_id = (args or "").strip().split()[0] if (args or "").strip() else ""
+    entry = PENDING_REUSE.pop(entry_id, None)
+    if not entry:
+        await ctx.send("Ei reuse id-ta pelam na / expire hoye geche — "
+                       "`!reuse` diye abar banao (10 min-er modhye).")
+        return
+    video_id = entry["video_id"]
+    permission = entry["permission"]
+    await ctx.send(f"⬇️ CC video download hocche ({video_id})…")
+    data, reason = await asyncio.to_thread(
+        reuse.download_cc_video, video_id, permission)
+    reuse.log_decision(video_id, {
+        "license": permission.get("license", ""),
+        "downloaded": bool(data),
+        "why": reason,
+    }, log_path=REUSE_LOG_PATH)
+    if not data:
+        await ctx.send(f"❌ Download holo na: {reason}")
+        return
+    # Attribution + edit reminder — raw copy kokhono upload hobe na.
+    await ctx.send(
+        f"✅ Download hoyeche ({len(data) // 1024} KB).\n"
+        f"{reuse.build_attribution(permission)}\n\n"
+        "Ebar edit koro: `!repurpose` diye Shorts kato, caption/voiceover "
+        "dao, tarpor `!upload` diye confirm kore upload koro.")
+
+
+# --- SURPRISE-B: !repurpose ---
+@bot.command(name="repurpose")
+async def cmd_repurpose(ctx, *, args: str = ""):
+    """`!repurpose` (+ video attachment, owner only).
+
+    Lomba video theke 3-ta Shorts kate (hook + 2 peak, 1080x1920,
+    caption burn). Fail hole LOUDLY janano hoy — silent skip na.
+    Duration ashol video theke probe kora hoy (videomaker) — 60s
+    dhore kata hoy na.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can repurpose videos")
+        return
+    atts = [a for a in (getattr(ctx.message, "attachments", []) or [])
+            if social.is_video_attachment(a)]
+    if not atts:
+        await ctx.send("🎬 Video file attach koro — `!repurpose` diye "
+                       "3-ta Shorts katbo (hook + 2 peak).")
+        return
+    await ctx.send("✂️ 3-ta Shorts katchi (hook + 2 peak, 1080x1920)…")
+    video_bytes = await atts[0].read()
+    duration = await asyncio.to_thread(
+        videomaker.probe_video_seconds, video_bytes)
+    if not duration:
+        duration = MAKEVIDEO_DEFAULT_SECONDS
+    try:
+        segments = repurpose.pick_segments(duration, [])
+        shorts = await asyncio.to_thread(
+            repurpose.cut_shorts, video_bytes, segments)
+    except Exception as exc:
+        await ctx.send(f"❌ Shorts kata jayni: {exc}")
+        return
+    for i, (clip, caption) in enumerate(shorts, 1):
+        await ctx.send(
+            f"✂️ Short {i}/3 — {caption}",
+            file=discord.File(io.BytesIO(clip),
+                              filename=f"short_{i}.mp4"))
+    await ctx.send("Upload korte `!upload` diye confirm koro.")
+
+
+# --- SURPRISE-B: !aajkerkaaj (Boss Mode) ---
+@bot.command(name="aajkerkaaj")
+async def cmd_aajkerkaaj(ctx, *, args: str = ""):
+    """`!aajkerkaaj [niche]` (owner only) — Boss Mode: aajker 6-step plan.
+
+    research -> script -> voice -> visual -> editor -> dm.
+    Prottek step-er age narrate kora hoy; fail kora step LOUDLY
+    janano hoy, plan cholte thake — fake-done kokhono na.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can run boss mode")
+        return
+    niche = (args or "").strip() or "general"
+    await ctx.send(f"📋 Aajker kaaj banacchi — niche: **{niche}**…")
+
+    def _boss_generate(prompt):
+        return generate_text(prompt, BY_KEY["research"].system,
+                             agent_key="research")
+
+    plan = await asyncio.to_thread(
+        bossmode.build_day_plan, niche, _boss_generate)
+    lines = [f"📋 **Aajker Kaaj** ({niche}) — 6 step:"]
+    for i, step in enumerate(plan["steps"], 1):
+        lines.append(f"{i}. {step['title']}: {step['task']}")
+    await ctx.send("\n".join(lines))
+    # NOTE: step chalano (run_day_plan) ekhane plug korte hobe — prottek
+    # step-er runner holo bot-er ashol flow (!reel / !makevideo-er moto).
+    # Runner na thakle plan-ta shudhu dekhano hoy, chalano hoy na —
+    # fake-done bolbo na.
+    await ctx.send("Plan ready. Step chalate `!reel <topic>` / "
+                   "`!makevideo <topic>` use koro.")
+
+
+# --- SURPRISE-B: !stock ---
+@bot.command(name="stock")
+async def cmd_stock(ctx, *, args: str = ""):
+    """`!stock <query>` (owner only) — Pexels/Pixabay stock video search.
+
+    Key na thakle plainly 'not configured' bolbe — fake URL kokhono na.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can search stock videos")
+        return
+    query = (args or "").strip()
+    if not query:
+        await ctx.send("`!stock <query>` likho — jemon `!stock city night`.")
+        return
+    results, reason = await asyncio.to_thread(stock.search_stock, query)
+    if not results:
+        await ctx.send(f"❌ Stock video pelam na: {reason}")
+        return
+    lines = [f"🎞️ **Stock videos** — '{query}' ({len(results)}-ta):"]
+    for i, r in enumerate(results[:5], 1):
+        lines.append(f"{i}. {r['duration']:.0f}s — "
+                     f"{r.get('photographer') or 'unknown'} — {r['url']}")
+    await ctx.send("\n".join(lines))
+
+
+# --- SURPRISE-B: !dmfunnel ---
+@bot.command(name="dmfunnel")
+async def cmd_dmfunnel(ctx, *, args: str = ""):
+    """`!dmfunnel list|add <keyword>|on <keyword>|off <keyword>` (owner only).
+
+    Keyword funnel: keu DM/comment-e keyword likhle bot auto-reply dey —
+    SUDHU 24h window-er modhye, funnel ON thakle.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can manage DM funnels")
+        return
+    parts = (args or "").strip().split(None, 1)
+    action = parts[0].lower() if parts else "list"
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if action == "list" or not action:
+        await ctx.send(dmfunnels.funnel_summary(DM_FUNNELS))
+        return
+    if action == "add":
+        if not rest:
+            await ctx.send("`!dmfunnel add <keyword>` likho.")
+            return
+
+        def _dm_generate(prompt):
+            return generate_text(prompt, BY_KEY["dm"].system,
+                                 agent_key="dm")
+
+        funnel = await asyncio.to_thread(
+            dmfunnels.draft_funnel, rest, "", _dm_generate)
+        DM_FUNNELS.append(funnel)
+        await ctx.send(f"✅ Funnel banano holo: `{funnel.keyword}`\n"
+                       f"Reply 1: {funnel.replies[0]}\n"
+                       f"Reply 2: {funnel.replies[1]}")
+        return
+    if action in ("on", "off"):
+        keyword = rest.lower()
+        found = None
+        for f in DM_FUNNELS:
+            if f.keyword == keyword:
+                found = f
+                break
+        if not found:
+            await ctx.send(f"`{keyword}` funnel-ta pelam na — "
+                           "`!dmfunnel list` dekho.")
+            return
+        found.enabled = (action == "on")
+        await ctx.send(f"`{keyword}` funnel "
+                       f"{'ON ✅' if found.enabled else 'OFF ⛔'} holo.")
+        return
+    await ctx.send("`!dmfunnel list` / `!dmfunnel add <keyword>` / "
+                   "`!dmfunnel on|off <keyword>`")
+
+
 # ---------------------------------------------------------------- video maker (!makevideo)
 
 MAKEVIDEO_DEFAULT_SECONDS = 60
@@ -1467,6 +2075,13 @@ MAKEVIDEO_HELP = (
     "≈ $3.20; Fast ≈ $6.40/min. Billing-enabled Gemini key "
     "(GEMINI_API_KEY_VEO) lagbe — key na thakle bot plainly bolbe ar "
     "Track A use korbe.\n"
+    "• Track A (Flow clip): Flow-e banano clip attach korle bot stitch + "
+    "voiceover + captions korbe. Clip na thakle stock video (`!stock "
+    "<query>`) ba CC video (`!reuse <id>`) use kora jay — kintu CC video "
+    "age edit korte hobe, raw copy kokhono upload hobe na.\n"
+    "• Live voice (LIVE_VOICE=1) ekhono prepare-only — default OFF; "
+    "OFF thakle ba live fail korle ekhonkar request/response TTS path-e "
+    "cholbe, bot kokhono crash korbe na.\n"
     "• Upload sudhu `!upload confirm <id>`-te hobe — video age dekhe "
     "tarpor confirm koro."
 )
@@ -1812,6 +2427,12 @@ async def _run_makevideo(ctx, topic, seconds, veo_mode, attachments):
     }
     await _narrate_progress(
         guild, "Video ready! Upload-er jonno confirm koro.")
+    # SURPRISE-A: daily work log — only real completed work.
+    try:
+        worklog.log_work("editor", f"makevideo {title} ({seconds}s)",
+                         f"{len(video_bytes) // 1024} KB, upload pending")
+    except Exception:
+        pass
     await ctx.send(
         f"🎬 **Video ready — {title}** ({seconds}s, "
         f"{len(video_bytes) // 1024} KB)\n"

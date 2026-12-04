@@ -218,6 +218,29 @@ def probe_audio_seconds(audio_bytes: bytes) -> float | None:
         return None
 
 
+def probe_video_seconds(video_bytes: bytes) -> float | None:
+    """Duration in seconds of video bytes, or None when unparsable.
+
+    Same ffmpeg -i stderr parse as probe_audio_seconds. Used by
+    !repurpose so peak segments land on the REAL duration instead of
+    assuming 60s. Never raises.
+    """
+    try:
+        if not video_bytes:
+            return None
+        exe = ffmpeg_exe()
+        if not exe:
+            return None
+        with tempfile.TemporaryDirectory(prefix="vm_probe_") as tmp:
+            path = os.path.join(tmp, "video.bin")
+            with open(path, "wb") as fh:
+                fh.write(video_bytes)
+            _rc, stderr = _run_ffmpeg(exe, ["-i", path], timeout=60)
+            return _parse_duration_seconds(stderr)
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # SRT writing
 # ---------------------------------------------------------------------------

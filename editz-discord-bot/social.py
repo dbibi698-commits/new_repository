@@ -558,6 +558,30 @@ def format_trending(items, top=3):
 
 # ---------------------------------------------------------------- YouTube edit / thumbnail
 
+def fetch_youtube_video_meta(video_id):
+    """YouTube videos.list (snippet,status) for one video id.
+
+    Returns the videos.list reply dict ({"items": [...]}). Raises
+    UploadError on any failure. Used by the CC permission check
+    (!reuse) — the license lives in items[0]["status"]["license"].
+    """
+    video_id = (video_id or "").strip()
+    if not video_id:
+        raise UploadError("Video id dao ni.")
+    token = refresh_youtube_token()
+    url = (f"{YOUTUBE_VIDEOS_API}?part=snippet,status&id={video_id}")
+    try:
+        resp = requests.get(url, headers={"Authorization": f"Bearer {token}"},
+                            timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"YouTube video dekhte network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "YouTube video-ta dekhte parlam na (HTTP "
+            f"{resp.status_code}) — {resp.text[:200]}")
+    return resp.json()
+
+
 def edit_youtube_video(video_id_or_last, title=None, description=None,
                        tags=None, privacy=None):
     """Edit a YouTube video's title/description/tags/privacy.

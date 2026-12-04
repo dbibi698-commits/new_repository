@@ -2657,6 +2657,17 @@ class VoiceChat:
                 # Voice Agent's manager answers when it exists.
                 print(f"[voice] heard {member.display_name}: "
                       f"'{transcript[:80]}' -> bot itself (Aigent)")
+                # SURPRISE-A: "Aigent, tumi ki kaj korecho?" — the
+                # bot-name path never reaches _respond_to_turn, so the
+                # work question is answered here (whole-team summary).
+                from bot import _surprise_is_work_question as _is_wq
+                if _is_wq(transcript):
+                    voice_mgr = get_agent_manager("voice")
+                    target = (voice_mgr if voice_mgr is not None
+                              else self)
+                    await target._answer_work_question_as_bot(
+                        guild, member, transcript)
+                    return
                 voice_mgr = get_agent_manager("voice")
                 if voice_mgr is not None and voice_mgr is not self:
                     await voice_mgr._answer_as_bot(guild, member)
@@ -2693,6 +2704,14 @@ class VoiceChat:
             await self._play_ack(guild, agent)
         except Exception as exc:
             print(f"[voice] ack error (kept going): {exc}")
+        # SURPRISE-A: work question ("tumi ki kaj korecho?") — answer
+        # in Bangla from the work log only, never invent work. The
+        # ack already spoke; this returns before any reply generation.
+        from bot import _surprise_is_work_question as _is_wq
+        if _is_wq(transcript):
+            await self._answer_work_question(guild, member, transcript,
+                                            agent)
+            return
         # Progress narration (text): the ack already spoke, but the user
         # also sees WHAT is being worked on — no silent gap while the
         # full reply is generated (seconds, never literal milliseconds).
@@ -2762,6 +2781,96 @@ class VoiceChat:
                     await send_as_agent(channel, agent, reply)
             except Exception as exc:
                 print(f"[voice] text fallback failed: {exc}")
+
+    async def _answer_work_question(self, guild, member, transcript, agent):
+        """Work-question reply for a NAMED agent turn (Surprise-A).
+
+        Spoken: concise summary (counts). Text: the full log list.
+        Never invents work — an empty log says so plainly.
+        """
+        from bot import (_surprise_handle_work_question as _handle_wq,
+                         _target_channel, send_as_agent)
+        try:
+            import worklog as _worklog
+            items, counts = _worklog.today(agent=agent.key)
+        except Exception as exc:
+            print(f"[voice] work-question log read failed: {exc}")
+            items, counts = [], {}
+        if not items:
+            line = ("Aaj ami ekhono kono kaj log kori ni — kichu korle "
+                    "ekhane dekhabe. Ki kaj korabo bolo!")
+            spoken = await self._speak(guild, line, agent.voice,
+                                       agent_key=agent.key)
+            if not spoken:
+                try:
+                    channel = await _target_channel(guild)
+                    if channel is not None:
+                        await send_as_agent(channel, agent, line)
+                except Exception as exc:
+                    print(f"[voice] work-question text fallback failed: "
+                          f"{exc}")
+            return
+        total = sum(counts.values()) if counts else len(items)
+        spoken_line = (f"Aaj ami {total}-ta kaj korechi. "
+                       + ", ".join(f"{a} {c}-ta"
+                                   for a, c in counts.items())
+                       + ". Puro list text channel-e dilam.")
+        await self._speak(guild, spoken_line[:600], agent.voice,
+                          agent_key=agent.key)
+        # Full list always goes to text, even when speaking worked.
+        try:
+            full = _handle_wq(transcript, agent.key)
+            channel = await _target_channel(guild)
+            if channel is not None:
+                await send_as_agent(channel, agent, full)
+        except Exception as exc:
+            print(f"[voice] work-question list post failed: {exc}")
+
+    async def _answer_work_question_as_bot(self, guild, member, transcript):
+        """Whole-team work summary for the Aigent path (Surprise-A).
+
+        The bot-name path never reaches _respond_to_turn, so the
+        work question is answered here: spoken concise team summary
+        in the Voice Agent's voice + full list in text.
+        """
+        from bot import (_surprise_handle_work_question as _handle_wq,
+                         _target_channel)
+        from personas import BY_KEY
+        voice_agent = BY_KEY["voice"]
+        try:
+            import worklog as _worklog
+            items, counts = _worklog.today(agent=None)
+        except Exception as exc:
+            print(f"[voice] team work-question log read failed: {exc}")
+            items, counts = [], {}
+        if not items:
+            line = ("Aaj team ekhono kono kaj log kore ni — kichu korle "
+                    "ekhane dekhabe. Ki kaj korabo bolo!")
+            spoken = await self._speak(guild, line, voice_agent.voice,
+                                       agent_key="voice")
+            if not spoken:
+                try:
+                    channel = await _target_channel(guild)
+                    if channel is not None:
+                        await channel.send(line)
+                except Exception as exc:
+                    print(f"[voice] team work-question fallback failed: "
+                          f"{exc}")
+            return
+        total = sum(counts.values()) if counts else len(items)
+        spoken_line = (f"Aaj team mot {total}-ta kaj koreche. "
+                       + ", ".join(f"{a} {c}-ta"
+                                   for a, c in counts.items())
+                       + ". Puro list text channel-e dilam.")
+        await self._speak(guild, spoken_line[:600], voice_agent.voice,
+                          agent_key="voice")
+        try:
+            full = _handle_wq(transcript, None)
+            channel = await _target_channel(guild)
+            if channel is not None:
+                await channel.send(full)
+        except Exception as exc:
+            print(f"[voice] team work-question list post failed: {exc}")
 
     async def _answer_as_bot(self, guild, member):
         """Reply when the user called the BOT itself ("Aigent").

@@ -3981,7 +3981,8 @@ VC.generate_speech = _orig_vc_speech
 # ---------------------------------------------------------------- snippet suites (social/Veo/image + videomaker)
 print("== snippet suites (subprocess) ==")
 import subprocess as _subprocess
-for _snippet in ("test_social_suite.py", "test_videomaker_suite.py"):
+for _snippet in ("test_social_suite.py", "test_videomaker_suite.py",
+                 "test_surprise_a.py", "test_surprise_b.py"):
     _snippet_path = os.path.join(_repo, _snippet)
     try:
         _res = _subprocess.run(

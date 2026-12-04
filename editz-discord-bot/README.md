@@ -191,6 +191,59 @@ long-lived (revoke na korle).
 
 ---
 
+## Surprise Brain (Phase 2 — agents-er vetorer brain)
+
+- **Live web brain (Research):** `webbrain.py` — DuckDuckGo search +
+  page-reading, kono key lage na. `!radar <niche>` sokaler top-5 trend
+  dekhay (YouTube Trending India + live web). Live data na pele plainly
+  bole — kokhono fake trending number banay na.
+- **Viral score:** `!viralscore <idea> [trend=8 hook=7 novelty=6]` —
+  0–100 score + 2–3-ta reason (formula public: 40% trend fit + 35%
+  hook + 25% novelty). Default value dile ROUGH bole flag hoy.
+- **Competitor watch:** `!competitors` — COMPETITOR_CHANNEL_IDS env
+  var-e dewa channel-gulo-r latest video 2x views pelei alert. Prothom
+  dekha-y baseline set hoy, alert na.
+- **Content calendar:** `!calendar <niche>` — 7 din-er plan (topic +
+  format + hook), week-start Monday onujayi memory-te cache thake.
+- **Daily work log:** prottek agent-er kaj `logs/<agent>-YYYY-MM-DD.jsonl`-e
+  joma hoy. Voice-e "tumi ki kaj korecho?" / "Aigent, ki kaj korecho?"
+  jiggesh korle mukhe choto summary + text-e puro list. `!today`
+  (sobar) ar `!report <agent> [date]` — log-e ja nei ta "korechi" bola
+  hoy na. **Note:** Render free filesystem deploy-er por wipe hoy —
+  log/memory ek deploy-er modhyei thake (restart-e thake, redeploy-e na).
+- **Auto-post:** `!autopost on/off/status` (owner only, default OFF) —
+  SUDHU bot-er nijer banano ORIGINAL video, dine max 5-ta, age Gemini
+  self-check (fail = post hobe na, boss-ke DM). `!autopost off`
+  kill-switch. Manual `!upload confirm` flow jemon chilo temon-i ache.
+- **Permission-checked re-use:** `!reuse <youtube-id-or-url>` — age
+  YouTube license check: SUDHU Creative Commons (CC-BY) ba description-e
+  sposhto "free to use" lekha thaklei download; standard license hole
+  SKIP. Attribution (creator + original URL) badhyotamulok, ar age edit
+  (cuts/captions/voiceover) korte hobe — raw copy kokhono post hoy na.
+  Instagram theke kokhono download na. Prottek decision
+  `reuse-decisions.jsonl`-e log hoy. `!reuseconfirm <id>` diye download.
+- **Repurpose:** `!repurpose` (+ video attach) — lomba video theke 3-ta
+  Shorts (hook + 2 peak, 1080x1920). Duration ashol video theke probe
+  kora hoy.
+- **Boss Mode:** `!aajkerkaaj [niche]` — 6-step din-er plan (research →
+  script → voice → visual → editor → dm). Plan dekhano hoy; step
+  chalate `!reel` / `!makevideo` use koro (runner plug kora baki — plan
+  chalano hoyeche bole fake claim kora hoy na).
+- **Stock video:** `!stock <query>` — Pexels/Pixabay (key thakle).
+  Key na thakle "not configured" bole.
+- **DM funnels:** `!dmfunnel list|add <keyword>|on|off` — keyword-e
+  auto-reply chain; auto-send SUDHU funnel ON + 24h window-er modhye.
+- **Cross-post:** `!upload`-e caption package ekhon prottek platform-er
+  jonno tune hoy (YouTube full description, IG short caption +
+  hashtags, FB conversational).
+- **Live voice (prepare-only):** `LIVE_VOICE=1` dile Gemini Live
+  streaming path (`livevoice.py`) try korbe; default OFF ba live fail
+  korle ekhonkar request/response TTS path-e cholbe — kokhono crash na.
+  Ack clip instant, full reply ~1–2s-e stream hoy; millisecond-e full
+  reply kokhono claim kora hoy na.
+- **Style mirroring:** agent-ra tomar bhasha/style-e uttor dey
+  (Bangla/Banglish/Hindi/Hinglish/English), 1–3-ta choto sentence.
+
 ## Honest limits (age theke jene rakho)
 
 - **Voice (General voice, 24/7):** Aigent + 6 agent bots — protteke NIJER
@@ -223,6 +276,8 @@ long-lived (revoke na korle).
   nije korbe (app-er motoi niyom). Upload-o sudhu tomar confirm-er
   porei hoy. IG comment/DM auto-reply SUDHU tokhon-i chole jokhon tumi
   nije `!igautoreply on` / `!igdmautoreply on` likhe chalu koro — default OFF.
+  `!autopost on` dile SUDHU bot-er nijer banano original video dine max
+  5-ta auto-post hoy (self-check soho); `!autopost off` kill-switch.
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
 - **Speaking — Gemini TTS + Edge TTS fallback:** prottek agent NIJER
