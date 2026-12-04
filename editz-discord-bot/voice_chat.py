@@ -1204,17 +1204,49 @@ class VoiceChat:
             self._udp_keepalive_task = asyncio.create_task(
                 self._udp_keepalive_loop())
         # One silent self-test: proves the whole play path (ffmpeg spawn
-        # -> opus encode -> send) without making any audible sound.
+        # -> opus encode -> send) without making any audible sound. It
+        # plays only AFTER the startup ratchet refresh (see
+        # _startup_refresh_and_selftest): the tone is the cross-bot
+        # hearing proof — if it played first, it would be exactly the
+        # traffic that fails (members who joined after the last
+        # prepare have no decryptor; live: 30 fails, 0 ok).
         try:
-            for guild in list(self.bot.guilds):
-                vc = self._vcs.get(guild.id)
-                if vc is not None and vc.is_connected():
-                    asyncio.create_task(self.run_selftest(guild))
-                    break
+            asyncio.create_task(self._startup_refresh_and_selftest())
         except Exception:
             pass
         self._push_status()
         print("[voice] voice chat started (General voice, always on)")
+
+    async def _startup_refresh_and_selftest(self, refresh_delay=6,
+                                            tone_delay=2):
+        """Refresh DAVE ratchets, then play the self-test tone.
+
+        Waits `refresh_delay` seconds after start() (the gateway
+        needs a moment to announce group membership), refreshes the
+        decryptor map in every connected guild, waits `tone_delay`
+        more seconds (so the OTHER bot's refresh has landed too),
+        then plays the tone in the first connected guild. The tone
+        is the cross-bot hearing proof: the other bot's
+        dave_decrypt_ok must rise when it plays. Never raises.
+        """
+        try:
+            await asyncio.sleep(refresh_delay)
+            for guild in list(self.bot.guilds):
+                try:
+                    vc = self._vcs.get(guild.id)
+                    if vc is not None and vc.is_connected():
+                        self._refresh_dave_ratchets(
+                            guild, reason="startup")
+                except Exception:
+                    continue
+            await asyncio.sleep(tone_delay)
+            for guild in list(self.bot.guilds):
+                vc = self._vcs.get(guild.id)
+                if vc is not None and vc.is_connected():
+                    await self.run_selftest(guild)
+                    break
+        except Exception as exc:
+            print(f"[voice] startup self-test error: {exc}")
 
     def _check_audio_libs(self):
         self._opus_ok = ensure_opus_loaded()

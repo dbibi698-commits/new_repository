@@ -62,6 +62,7 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "dave_session_ready": None, "dave_session_status": None,
            "dave_epoch": None, "dave_pending_transitions": [],
            "dave_group_members": [], "dave_last_error": "",
+           "dave_ratchet_refreshes": 0,
            # Per-agent bots (voice_hub aggregate_agent_status): one
            # entry per agent key with token/voice/counter truth.
            "agents": {}}

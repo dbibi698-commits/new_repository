@@ -2462,6 +2462,30 @@ VC.refresh_ratchets_for_guild(999999, reason="test")
 check("refresh_ratchets_for_guild with an unknown guild never raises",
       True)
 
+# keepalive accepts the ratchet-refresh counter (set_status filters
+# unknown keys — without this the counter never reaches /health).
+_KA.set_status(dave_ratchet_refreshes=2)
+check("keepalive _status accepts dave_ratchet_refreshes",
+      _KA._status.get("dave_ratchet_refreshes") == 2)
+
+# Startup refresh-then-tone: the tone plays only AFTER the refresh,
+# so it is the cross-bot hearing proof instead of the traffic that
+# fails (live: tones at connect failed 30x before any refresh ran).
+_fbot.guilds = [_guild]
+_sess_st2 = _FakeDaveSession(ready=True, epoch=1,
+                             group_ids=[1111, 999, 555],
+                             no_decryptor_for={555})
+_mgr_st2 = VC.VoiceChat(_fbot)
+_vc_st2 = _FakeVC2(
+    _FakeVoiceChannel([_FakeMember(999), _FakeMember(555)]),
+    conn=_FakeDaveConn(dave=1, session=_sess_st2), plays=True)
+_mgr_st2._vcs[111] = _vc_st2
+_asyncio.run(_mgr_st2._startup_refresh_and_selftest(
+    refresh_delay=0, tone_delay=0))
+check("startup refresh-then-tone refreshes ratchets before playing",
+      _sess_st2.prepare_calls == [(0, 1)]
+      and _mgr_st2._selftest == "ok")
+
 # Agent-bound manager: only its own ack clip is warmed.
 _mgr_ab = VC.VoiceChat(None, agent_key="voice")
 _calls_ab = []
