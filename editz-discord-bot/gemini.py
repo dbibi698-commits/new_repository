@@ -33,7 +33,13 @@ import requests
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 VOICE_UNDERSTAND_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
-TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview"]
+TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts",
+              "gemini-3.8-flash-tts"]
+# NOTE: the documented Gemini TTS models are gemini-3.1-flash-tts-preview
+# and gemini-2.5-flash-preview-tts (checked 2026-12-04) — they go FIRST.
+# gemini-3.8-flash-tts is NOT in any Google documentation; it stays last
+# in case it exists. (The old order tried the unverified model first on
+# every TTS call, so every greeting/ack/reply wasted a failed request.)
 TIMEOUT = 60
 AUDIO_TIMEOUT = 90
 

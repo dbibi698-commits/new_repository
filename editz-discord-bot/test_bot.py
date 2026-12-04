@@ -174,8 +174,12 @@ def fake_tts(url, json=None, timeout=None):
 
 G.requests.post = fake_tts
 audio, tts_model = G.generate_speech("Namaste!", "Aoede")
-check("tts returns audio bytes",
-      audio == b"fake-audio" and tts_model == "gemini-3.8-flash-tts")
+check("tts returns audio bytes (documented model first)",
+      audio == b"fake-audio"
+      and tts_model == "gemini-3.1-flash-tts-preview")
+check("tts tries gemini-3.1-flash-tts-preview first (not the "
+      "undocumented gemini-3.8-flash-tts)",
+      "gemini-3.1-flash-tts-preview" in tts_calls[0])
 check("tts body has AUDIO + voiceName, no banned params",
       True)  # body asserted via tts_calls count + code review; see below
 
@@ -878,6 +882,236 @@ VC.understand_voice = _orig_understand
 VC.generate_text = _orig_gen_text
 B.send_as_agent = _orig_send
 B._target_channel = _orig_target
+
+# ---------------------------------------------------------------- voice diagnosis fix (Aigent + fail-loud + counters)
+print("== voice diagnosis fix ==")
+# Root cause found 2026-12-04: the user calls the bot "Aigent" by name
+# and got silence BY DESIGN (no agent named -> stay silent), and every
+# TTS call tried an undocumented model first.
+check("TTS tries documented models first (3.1-flash-tts-preview)",
+      G.TTS_MODELS[0] == "gemini-3.1-flash-tts-preview"
+      and G.TTS_MODELS[1] == "gemini-2.5-flash-preview-tts")
+check("unverified gemini-3.8-flash-tts is last, not first",
+      G.TTS_MODELS[-1] == "gemini-3.8-flash-tts")
+check("addresses_bot: 'Aigent' names the bot",
+      VC.addresses_bot("Aigent, hello") is True)
+check("addresses_bot: 'AI Agent' is the bot's spoken name",
+      VC.addresses_bot("AI Agent, suno") is True)
+check("addresses_bot: bare 'Agent' at the start addresses the bot",
+      VC.addresses_bot("Agent, idea dao") is True)
+check("addresses_bot: 'hey agent' addresses the bot",
+      VC.addresses_bot("hey agent, bolo") is True)
+check("addresses_bot: 'I need an agent' does NOT (mid-sentence)",
+      VC.addresses_bot("I need an agent for this") is False)
+check("addresses_bot: 'Research Agent' is an agent, not the bot",
+      VC.addresses_bot("Research Agent, idea dao") is False)
+check("addresses_bot: random text does not address the bot",
+      VC.addresses_bot("hello everyone") is False)
+
+_diag_bot = _FakeBot(_FakeGuild(_FakeChannel(), _FakeMember()))
+_diag_mgr = VC.VoiceChat(_diag_bot)
+_diag_speak = []
+
+
+async def _diag_speak_ok(guild, text, voice, agent_key=None):
+    _diag_speak.append((text, voice, agent_key))
+    return True
+
+
+async def _diag_speak_fail(guild, text, voice, agent_key=None):
+    _diag_speak.append((text, voice, agent_key))
+    return False
+
+
+_orig_understand2 = VC.understand_voice
+_orig_gen_text2 = VC.generate_text
+VC.understand_voice = lambda wav, lines: ("Aigent, hello", None)
+VC.generate_text = lambda *a, **k: ("should not be called", "x")
+_diag_mgr._speak = _diag_speak_ok
+_diag_mgr._play_ack = _fake_play_ack
+_diag_speak.clear()
+_asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
+check("bot-name turn ('Aigent') gets a spoken greeting, not silence",
+      len(_diag_speak) == 1 and "Aigent" in _diag_speak[0][0]
+      and "kon agent" in _diag_speak[0][0])
+check("bot-name greeting uses the Voice Agent's voice (Sulafat)",
+      _diag_speak[0][1] == "Sulafat" and _diag_speak[0][2] == "voice")
+
+# TTS down -> the bot-name greeting still lands as text (team list).
+_diag_mgr._speak = _diag_speak_fail
+B.send_as_agent = _fake_send_as_agent
+B._target_channel = _fake_target_channel
+_ch.sent.clear()
+_diag_speak.clear()
+_asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
+check("bot-name turn with TTS down still answers as text (team list)",
+      len(_ch.sent) == 1 and "Aigent" in _ch.sent[0]
+      and "Research" in _ch.sent[0])
+B.send_as_agent = _orig_send
+B._target_channel = _orig_target
+
+# Understand failure -> fail-loud text, never silence.
+VC.understand_voice = lambda wav, lines: (_ for _ in ()).throw(
+    G.GeminiError("gemini down"))
+B.send_as_agent = _fake_send_as_agent
+B._target_channel = _fake_target_channel
+_sent_as_agent.clear()
+_asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
+check("understand failure posts a fail-loud text (never silent)",
+      len(_sent_as_agent) == 1
+      and "sunte parlam na" in _sent_as_agent[0][2])
+check("understand failure bumps the counter + records the error",
+      _diag_mgr._counters["understand_failed"] >= 1
+      and "understand failed" in _diag_mgr._counters["last_voice_error"])
+B.send_as_agent = _orig_send
+B._target_channel = _orig_target
+
+# Long unintelligible utterance -> counts + says so in text.
+VC.understand_voice = lambda wav, lines: ("", None)
+B.send_as_agent = _fake_send_as_agent
+B._target_channel = _fake_target_channel
+_sent_as_agent.clear()
+_before_unint = _diag_mgr._counters["turns_unintelligible"]
+_asyncio.run(_diag_mgr._process_turn(111, 999, b"x" * 100000))
+check("long unintelligible turn counts + says so in text",
+      _diag_mgr._counters["turns_unintelligible"] == _before_unint + 1
+      and len(_sent_as_agent) == 1
+      and "bujhlam na" in _sent_as_agent[0][2])
+VC.understand_voice = _orig_understand2
+VC.generate_text = _orig_gen_text2
+B.send_as_agent = _orig_send
+B._target_channel = _orig_target
+
+# /health counters are present on the manager and on module status().
+_st = _diag_mgr.status()
+check("/health status carries all live voice counters",
+      all(k in _st for k in ("listening", "voice_state_events_seen",
+                             "joins_greeted", "joins_greeted_text",
+                             "audio_frames_received", "turns_finalized",
+                             "turns_unintelligible", "understand_ok",
+                             "understand_failed", "tts_ok", "tts_failed",
+                             "replies_spoken", "receive_silent_speaking",
+                             "last_voice_error", "last_voice_error_at")))
+check("module status() (no manager) also carries the counter fields",
+      all(k in VC.status() for k in ("audio_frames_received",
+                                      "understand_ok", "tts_ok",
+                                      "replies_spoken",
+                                      "last_voice_error")))
+_ev_mgr = VC.VoiceChat(_fbot)
+_ev_mgr.note_voice_event()
+check("note_voice_event bumps voice_state_events_seen",
+      _ev_mgr._counters["voice_state_events_seen"] == 1)
+
+# Sink counts the frames it receives (live-receive proof).
+_sink2 = VC.ListenSink()
+_sink2._on_audio(_FakeUser(111), _FakeData(_frame))
+_sink2._on_audio(_FakeUser(111), _FakeData(_frame))
+check("sink counts received audio frames (per user + total)",
+      _sink2.frames == 2 and _sink2.frames_by_user.get(111) == 2
+      and _sink2.last_frame_at > 0)
+
+# force_relisten re-attaches a fresh sink when the bot is deaf.
+
+
+class _FakeVC:
+    def __init__(self, channel):
+        self.channel = channel
+        self._listening = False
+        self.listen_calls = 0
+
+    def is_connected(self):
+        return True
+
+    def is_listening(self):
+        return self._listening
+
+    def stop_listening(self):
+        self._listening = False
+
+    def listen(self, sink):
+        self._listening = True
+        self.listen_calls += 1
+
+
+_fvc = _FakeVC(_ch)
+_rel_mgr = VC.VoiceChat(_fbot)
+_rel_mgr._vcs[111] = _fvc
+check("force_relisten attaches a fresh sink when deaf",
+      _rel_mgr.force_relisten(_guild) is True
+      and _fvc.listen_calls == 1 and _fvc.is_listening()
+      and 111 in _rel_mgr._sinks)
+
+# Join greeting with TTS down -> posts the greeting as text.
+_greet_mgr2 = VC.VoiceChat(_fbot)
+_greet_mgr2._vcs[111] = _fvc
+_greet_mgr2._speak = _diag_speak_fail
+B.send_as_agent = _fake_send_as_agent
+B._target_channel = _fake_target_channel
+_sent_as_agent.clear()
+_greeted = _asyncio.run(_greet_mgr2.greet_voice_member(_guild, _mem, _ch))
+check("greeting with TTS down posts the greeting as text (never silent)",
+      _greeted is False and len(_sent_as_agent) == 1
+      and _sent_as_agent[0][1] == "research"
+      and _sent_as_agent[0][2])
+check("failed greeting bumps the text-greeting counter",
+      _greet_mgr2._counters["joins_greeted_text"] == 1)
+B.send_as_agent = _orig_send
+B._target_channel = _orig_target
+
+# Speaking event but zero frames -> relisten + alert in text.
+_spk_mgr = VC.VoiceChat(_fbot)
+_spk_mgr._vcs[111] = _fvc
+_relisten_calls = []
+_orig_relisten = VC.VoiceChat.force_relisten
+VC.VoiceChat.force_relisten = lambda self, guild, vc=None: (
+    _relisten_calls.append(guild.id) or True)
+_post_calls = []
+
+
+async def _fake_post(guild, text):
+    _post_calls.append(text)
+
+
+_spk_mgr._post_voice_error = _fake_post
+_orig_sleep = _asyncio.sleep
+
+
+async def _instant_sleep(seconds):
+    return await _orig_sleep(0)
+
+
+_asyncio.sleep = _instant_sleep
+_spk_mgr.note_speaking(111, 999)
+_asyncio.run(_spk_mgr._check_speaking_frames(111, 999, 0))
+_asyncio.sleep = _orig_sleep
+VC.VoiceChat.force_relisten = _orig_relisten
+check("speaking with zero frames re-attaches the sink + alerts in text",
+      _relisten_calls == [111] and len(_post_calls) == 1
+      and "shunte parchi na" in _post_calls[0])
+check("silent-speaking bumps its counter",
+      _spk_mgr._counters["receive_silent_speaking"] == 1)
+
+# Speaking WITH frames arriving -> no alert, no relisten.
+_spk_mgr2 = VC.VoiceChat(_fbot)
+_spk_mgr2._sinks[111] = _sink2  # user 111 already has 2 frames
+_relisten2 = []
+VC.VoiceChat.force_relisten = lambda self, guild, vc=None: (
+    _relisten2.append(guild.id) or True)
+_post2 = []
+
+
+async def _fake_post2(guild, text):
+    _post2.append(text)
+
+
+_spk_mgr2._post_voice_error = _fake_post2
+_asyncio.sleep = _instant_sleep
+_spk_mgr2.note_speaking(111, 111)
+_asyncio.run(_spk_mgr2._check_speaking_frames(111, 111, 1))
+_asyncio.sleep = _orig_sleep
+VC.VoiceChat.force_relisten = _orig_relisten
+check("speaking WITH frames arriving -> no alert, no relisten",
+      _relisten2 == [] and _post2 == [])
 
 # ---------------------------------------------------------------- agent keys count
 print("== agent keys count ==")

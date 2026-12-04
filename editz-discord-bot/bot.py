@@ -353,26 +353,48 @@ async def on_voice_state_update(member, before, after):
     # Only a fresh JOIN (was in no voice channel, now in one).
     if before.channel is None and after.channel is not None:
         print(f"[voice-join] {member} joined voice #{after.channel.name}")
+        manager = voice_chat.get_manager(bot)
+        if manager is not None:
+            # Live counter: every join event is observable in /health.
+            manager.note_voice_event()
         await greet_member(member.guild, member, kind="voice")
         # Spoken greeting — only if the member joined the channel the bot
         # is sitting in, and at most once per user per 10 minutes (no
         # spam on connection flaps). ONE agent greets, rotating, in its
         # OWN voice — the bot stays in General voice, never chases.
+        # On failure greet_voice_member posts the greeting as TEXT —
+        # the bot never stays silent on a join.
         try:
-            manager = voice_chat.get_manager(bot)
-            if (manager is not None and manager.is_in_channel(
-                    member.guild, after.channel)
-                    and manager.should_greet(member.guild.id, member.id)):
-                agent = manager.pick_greet_agent(member.guild.id)
-                spoken = await manager.play_text(
-                    member.guild,
-                    agent.voice_greet.format(mention=member.display_name),
-                    agent.voice,
-                    agent_key=agent.key,
-                )
-                print(f"[voice-greet] spoken={spoken} by {agent.name}")
+            if manager is not None:
+                await manager.greet_voice_member(
+                    member.guild, member, after.channel)
         except Exception as exc:
             print(f"[voice-greet] error: {exc}")
+
+
+@bot.event
+async def on_voice_member_speaking_state(member, ssrc, state):
+    """A member started/stopped speaking (voice gateway event).
+
+    Only the START matters here: if the gateway says a user is
+    speaking but no audio frames arrive, the receive path is broken —
+    the manager re-attaches the sink and says so in text.
+    """
+    try:
+        if member is None or member.bot or member.id == bot.user.id:
+            return
+        # state is a SpeakingState bitmask: voice=1 (mic), soundshare=2.
+        val = getattr(state, "value", state)
+        try:
+            val = int(val)
+        except Exception:
+            val = 0
+        if val & 1:
+            manager = voice_chat.get_manager(bot)
+            if manager is not None:
+                manager.note_speaking(member.guild.id, member.id)
+    except Exception as exc:
+        print(f"[voice] speaking-state error: {exc}")
 
 
 @bot.event
@@ -442,6 +464,13 @@ async def on_message(message):
                 pass
         return
 
+    # Calling the BOT itself by name ("Aigent") with no agent name ->
+    # same rule as voice: never stay silent. Greet + show the team.
+    if agent is None and voice_chat.addresses_bot(text):
+        await message.channel.send(
+            f"👋 Hey {message.author.mention}! Ami **Aigent** — kon "
+            f"agent-ke chao?\n" + agents_list_text())
+
     # @-mention the bot with no agent name -> show the team list.
     if bot.user in message.mentions and agent is None:
         await message.channel.send(agents_list_text())
@@ -454,6 +483,44 @@ async def on_message(message):
 @bot.command(name="agents")
 async def cmd_agents(ctx):
     await ctx.send(agents_list_text())
+
+
+@bot.command(name="voice")
+async def cmd_voice(ctx):
+    """Live voice diagnostics: connection, listening, frames, turns.
+
+    Proves the LIVE audio path by chat — the /health counters in
+    readable form, so the user can see whether the bot actually
+    hears and speaks, not just that it is "connected".
+    """
+    try:
+        manager = voice_chat.get_manager(bot)
+        st = voice_chat.status() if manager is None else manager.status()
+    except Exception as exc:
+        await ctx.send(f"⚠️ Voice status pawa gelo na ({exc}).")
+        return
+    lines = ["🎙️ **Voice status:**"]
+    if st.get("voice_connected"):
+        lines.append(f"• Connected: ✅ {st.get('voice_channel')}")
+    else:
+        lines.append("• Connected: ❌ Not in voice")
+    lines.append(f"• Listening: {'✅' if st.get('listening') else '❌'}")
+    lines.append(
+        f"• Audio frames: {st.get('audio_frames_received', 0)} | "
+        f"Turns: {st.get('turns_finalized', 0)}")
+    lines.append(
+        f"• Understand: ✅ {st.get('understand_ok', 0)} / "
+        f"❌ {st.get('understand_failed', 0)} | TTS: ✅ "
+        f"{st.get('tts_ok', 0)} / ❌ {st.get('tts_failed', 0)}")
+    lines.append(
+        f"• Replies spoken: {st.get('replies_spoken', 0)} | "
+        f"Greetings: {st.get('joins_greeted', 0)} "
+        f"(text: {st.get('joins_greeted_text', 0)})")
+    err = st.get("last_voice_error") or ""
+    if err:
+        lines.append(f"• Last error: {err} "
+                     f"({st.get('last_voice_error_at', '')})")
+    await ctx.send("\n".join(lines))
 
 
 @bot.command(name="help")

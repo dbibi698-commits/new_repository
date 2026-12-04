@@ -29,7 +29,19 @@ _started = False
 # published by voice_chat via set_status).
 _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "opus_loaded": False, "ffmpeg": None, "voice_recv": False,
-           "voice_selftest": "not_run", "agent_keys_set": 0}
+           "voice_selftest": "not_run", "agent_keys_set": 0,
+           # Live voice counters (published by voice_chat via set_status).
+           # These prove the LIVE audio path by curl — the static flags
+           # above only prove the host has opus/ffmpeg, not that the bot
+           # hears or speaks on a real turn.
+           "listening": False,
+           "voice_state_events_seen": 0, "joins_greeted": 0,
+           "joins_greeted_text": 0, "audio_frames_received": 0,
+           "turns_finalized": 0, "turns_unintelligible": 0,
+           "understand_ok": 0, "understand_failed": 0,
+           "tts_ok": 0, "tts_failed": 0, "replies_spoken": 0,
+           "receive_silent_speaking": 0,
+           "last_voice_error": "", "last_voice_error_at": ""}
 _status_lock = threading.Lock()
 
 # Public files for Instagram uploads: Instagram's API only accepts a

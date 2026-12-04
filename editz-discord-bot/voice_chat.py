@@ -70,6 +70,48 @@ _VOICE_SHORT = (
     "warm and natural like a real friend talking — no lecture, no lists."
 )
 
+# The bot's own name, as the user speaks it: "Aigent" sounds like
+# "AI Agent" when spoken, and often transcribes as a bare "agent".
+# A turn addressing the BOT (not an agent) must NEVER stay silent —
+# it gets a short greeting asking which agent they want.
+_BOT_NAME_RE = re.compile(r"\baigent\b|\bai\s+agent\b|\baiagent\b",
+                          re.IGNORECASE)
+_BOT_GREET_LINE = (
+    "Hey {name}! Ami Aigent — kon agent-ke chao? Research, Script, "
+    "Voice, Visual, Editor, DM — naam dhore dako!"
+)
+
+
+def addresses_bot(transcript):
+    """True when a spoken/text turn addresses the BOT itself ("Aigent").
+
+    Spoken "Aigent" transcribes as "Aigent", "AI Agent", or a bare
+    "agent" at the start ("Agent, ..."). A bare "agent" elsewhere in
+    the sentence ("I need an agent") does NOT count — only the bot's
+    name, or "agent" as the addressee at the start / after "hey".
+    """
+    text = (transcript or "").lower()
+    if _BOT_NAME_RE.search(text):
+        return True
+    if re.match(r"\s*agent\b", text):
+        return True
+    if re.search(r"\bhey\s+agent\b", text):
+        return True
+    return False
+
+
+# /health counter fields with their zero values (also used when the
+# voice manager does not exist yet, so the fields are always present).
+_ZERO_COUNTERS = {
+    "listening": False, "voice_state_events_seen": 0, "joins_greeted": 0,
+    "joins_greeted_text": 0, "audio_frames_received": 0,
+    "turns_finalized": 0, "turns_unintelligible": 0,
+    "understand_ok": 0, "understand_failed": 0,
+    "tts_ok": 0, "tts_failed": 0, "replies_spoken": 0,
+    "receive_silent_speaking": 0, "last_voice_error": "",
+    "last_voice_error_at": "",
+}
+
 # What "do the REAL work" means per agent: the concrete work product
 # the full output (posted to the text channel) must contain.
 WORK_BRIEF = {
@@ -258,6 +300,12 @@ class ListenSink:
         self._lock = threading.Lock()
         self._buffers = {}  # user_id -> {"pcm": bytearray, "last": float}
         self._sink = BasicSink(self._on_audio)
+        # Live-receive proof: every audio frame that reaches the sink.
+        # If the bot is in voice and a user speaks but `frames` stays 0,
+        # the receive path is broken — /health shows it.
+        self.frames = 0
+        self.frames_by_user = {}
+        self.last_frame_at = 0.0
 
     @property
     def sink(self):
@@ -272,6 +320,10 @@ class ListenSink:
                 return
             now = time.time()
             with self._lock:
+                self.frames += 1
+                self.frames_by_user[user.id] = \
+                    self.frames_by_user.get(user.id, 0) + 1
+                self.last_frame_at = now
                 buf = self._buffers.get(user.id)
                 if buf is None:
                     buf = self._buffers[user.id] = {
@@ -362,23 +414,89 @@ class VoiceChat:
         self._greet_index = {}  # guild_id -> next greeting agent index
         self._last_greet = {}   # (guild_id, user_id) -> timestamp
         self._selftest = "not_run"
+        # Live counters for /health (see _ZERO_COUNTERS for the fields).
+        # Counters reset on restart; that is fine — they prove the LIVE
+        # path since this process started, which is what matters.
+        self._counters = dict(_ZERO_COUNTERS)
+        self._counter_lock = threading.Lock()
+        self._speaking_at = {}  # (guild_id, user_id) -> (time, frames)
+        self._silent_alert_at = {}  # (guild_id, user_id) -> timestamp
+
+    # -- counters ----------------------------------------------------
+    def _bump(self, name, amount=1):
+        """Increment a live counter (thread-safe, never raises)."""
+        try:
+            with self._counter_lock:
+                self._counters[name] = self._counters.get(name, 0) + amount
+        except Exception:
+            pass
+
+    def _set_error(self, msg):
+        """Remember the last voice error for /health (never raises)."""
+        try:
+            with self._counter_lock:
+                self._counters["last_voice_error"] = (msg or "")[:200]
+                self._counters["last_voice_error_at"] = time.strftime(
+                    "%Y-%m-%d %H:%M:%S", time.gmtime())
+        except Exception:
+            pass
+
+    def note_voice_event(self):
+        """A voice-state event arrived (someone joined/left voice)."""
+        self._bump("voice_state_events_seen")
+
+    def _frames_total(self):
+        total = 0
+        for sink in list(self._sinks.values()):
+            try:
+                total += sink.frames
+            except Exception:
+                pass
+        return total
+
+    def _frames_for_user(self, guild_id, user_id):
+        sink = self._sinks.get(guild_id)
+        if sink is None:
+            return 0
+        try:
+            return sink.frames_by_user.get(user_id, 0)
+        except Exception:
+            return 0
 
     # -- status ------------------------------------------------------
     def status(self):
-        """For /health: is the bot in a voice channel, and which one?"""
+        """For /health: is the bot in a voice channel, and which one?
+
+        Includes the live counters — they are the only proof the bot
+        actually hears and speaks on real turns (the static opus/ffmpeg
+        flags only prove the host libraries exist).
+        """
         caps = _caps()
         caps["voice_selftest"] = self._selftest
+        listening = False
+        for vc in self._vcs.values():
+            try:
+                if vc.is_listening():
+                    listening = True
+            except Exception:
+                pass
+        with self._counter_lock:
+            counters = dict(self._counters)
+        counters["listening"] = listening
+        counters["audio_frames_received"] = self._frames_total()
         for vc in self._vcs.values():
             try:
                 if vc.is_connected() and vc.channel is not None:
                     out = {"voice_connected": True,
                            "voice_channel": vc.channel.name}
                     out.update(caps)
+                    out.update(counters)
                     return out
             except Exception:
                 continue
         out = {"voice_connected": False, "voice_channel": None}
         out.update(caps)
+        out.update(counters)
         return out
 
     def _push_status(self):
@@ -447,18 +565,39 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] ack warm-up failed ({exc})")
 
+    def _tts_sync(self, text, voice, agent_key=None):
+        """generate_speech with tts_ok/tts_failed counting (sync).
+
+        Returns audio bytes or None. Never raises.
+        """
+        try:
+            audio, _model = generate_speech(text, voice,
+                                            agent_key=agent_key)
+        except Exception as exc:
+            self._bump("tts_failed")
+            self._set_error(f"TTS error: {exc}")
+            return None
+        if audio:
+            self._bump("tts_ok")
+            return audio
+        self._bump("tts_failed")
+        self._set_error("TTS returned no audio")
+        return None
+
+    async def _tts(self, text, voice, agent_key=None):
+        """generate_speech with tts_ok/tts_failed counting (async)."""
+        return await asyncio.to_thread(self._tts_sync, text, voice,
+                                       agent_key)
+
     def _gen_ack_clips_sync(self):
         clips = {}
         for agent in AGENTS:
             if agent.key in self._ack_clips:
                 continue  # already cached — never burn a TTS call twice
-            try:
-                audio, _model = generate_speech(
-                    agent.ack, agent.voice, agent_key=agent.key)
-                if audio:
-                    clips[agent.key] = audio
-            except Exception:
-                continue
+            audio = self._tts_sync(agent.ack, agent.voice,
+                                   agent_key=agent.key)
+            if audio:
+                clips[agent.key] = audio
         return clips
 
     async def _play_ack(self, guild, agent):
@@ -573,6 +712,10 @@ class VoiceChat:
         self._vcs[guild.id] = vc
         self._ensure_listening(guild, vc)
         print(f"[voice] joined #{channel.name} in {guild.name} — listening")
+        # Members already sitting in the channel never fire a join
+        # event for us (e.g. bot restarted while the user was in
+        # voice) — greet them now, in the background, never blocking.
+        asyncio.create_task(self._greet_present(guild))
         self._push_status()
         return vc
 
@@ -589,6 +732,174 @@ class VoiceChat:
             self._sinks[guild.id] = sink
         except Exception as exc:
             print(f"[voice] listen failed in {guild.name}: {exc}")
+
+    def force_relisten(self, guild, vc=None):
+        """Stop the current reader (if any) and attach a fresh sink.
+
+        Used when the bot is connected but deaf: the reader thread can
+        die silently (router error, reconnect) while is_connected()
+        stays True — the watchdog and the speaking check call this to
+        get hearing back. Returns True when a fresh sink is attached.
+        """
+        try:
+            vc = vc or self._vcs.get(guild.id)
+            if vc is None:
+                return False
+            try:
+                if vc.is_listening():
+                    vc.stop_listening()
+            except Exception:
+                pass
+            self._sinks.pop(guild.id, None)
+            self._ensure_listening(guild, vc)
+            try:
+                ok = bool(vc.is_listening())
+            except Exception:
+                ok = False
+            print(f"[voice] force relisten in {guild.name}: "
+                  f"listening={ok}")
+            return ok
+        except Exception as exc:
+            print(f"[voice] force relisten failed: {exc}")
+            return False
+
+    async def greet_voice_member(self, guild, member, channel):
+        """Spoken greeting for a member who joined the bot's voice channel.
+
+        Returns True when the greeting was SPOKEN. When speaking fails
+        (TTS/playback), the greeting is posted as TEXT in the agents
+        channel instead — the bot NEVER stays silent on a join. The
+        10-minute per-user cooldown still applies.
+        """
+        if member is None or getattr(member, "bot", False):
+            return False
+        if channel is None or not self.is_in_channel(guild, channel):
+            return False
+        if not self.should_greet(guild.id, member.id):
+            return False
+        agent = self.pick_greet_agent(guild.id)
+        spoken = False
+        try:
+            spoken = await self.play_text(
+                guild,
+                agent.voice_greet.format(mention=member.display_name),
+                agent.voice,
+                agent_key=agent.key,
+            )
+        except Exception as exc:
+            print(f"[voice-greet] play failed: {exc}")
+        if spoken:
+            self._bump("joins_greeted")
+            print(f"[voice-greet] spoken greeting by {agent.name} "
+                  f"for {member.display_name}")
+            return True
+        # Spoken greeting failed — text fallback, never silence.
+        try:
+            from bot import _target_channel, send_as_agent
+            ch = await _target_channel(guild)
+            if ch is not None:
+                await send_as_agent(
+                    ch, agent,
+                    agent.welcome_back.format(mention=member.mention))
+                self._bump("joins_greeted_text")
+                print(f"[voice-greet] text fallback greeting by "
+                      f"{agent.name}")
+        except Exception as exc:
+            print(f"[voice-greet] text fallback failed: {exc}")
+            self._set_error("greet failed (voice + text)")
+        return False
+
+    async def _greet_present(self, guild):
+        """Greet non-bot members already in the bot's voice channel.
+
+        Covers restarts: if Render restarts the bot while the user is
+        already sitting in General voice, their join event happened
+        before the bot was there — without this they would never get a
+        greeting. At most 3 members, cooldown respected.
+        """
+        try:
+            vc = self._vcs.get(guild.id)
+            if vc is None or vc.channel is None:
+                return
+            for member in list(vc.channel.members)[:3]:
+                if getattr(member, "bot", False):
+                    continue
+                try:
+                    await self.greet_voice_member(guild, member,
+                                                  vc.channel)
+                except Exception:
+                    continue
+        except Exception as exc:
+            print(f"[voice] greet-present failed: {exc}")
+
+    async def _post_voice_error(self, guild, text):
+        """Post a short fail-loud message to the agents text channel."""
+        try:
+            from bot import _target_channel, send_as_agent
+            from personas import BY_KEY
+            channel = await _target_channel(guild)
+            if channel is not None:
+                await send_as_agent(channel, BY_KEY["voice"], text)
+        except Exception as exc:
+            print(f"[voice] error post failed: {exc}")
+
+    def note_speaking(self, guild_id, user_id):
+        """A Discord speaking event arrived for a user (gateway).
+
+        The speaking event comes over the voice gateway; audio frames
+        come over UDP. If frames do NOT follow a speaking event, the
+        receive path is broken — that is exactly "the bot hears
+        nothing". A background check proves it within seconds.
+        """
+        try:
+            key = (guild_id, user_id)
+            frames_now = self._frames_for_user(guild_id, user_id)
+            self._speaking_at[key] = (time.time(), frames_now)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(
+                    self._check_speaking_frames(guild_id, user_id,
+                                                frames_now))
+        except Exception:
+            pass
+
+    async def _check_speaking_frames(self, guild_id, user_id, frames_then):
+        """5s after a speaking event: did any audio frames arrive?
+
+        If not, the bot is connected but deaf — re-attach the sink and
+        say so in text (fail-loud). Alert at most once per user per
+        5 minutes.
+        """
+        await asyncio.sleep(5)
+        try:
+            key = (guild_id, user_id)
+            started, _ = self._speaking_at.get(key, (0, 0))
+            if time.time() - started > 30:
+                return  # a newer speaking event took over
+            frames_now = self._frames_for_user(guild_id, user_id)
+            if frames_now > frames_then:
+                return  # audio IS flowing — all good
+            last_alert = self._silent_alert_at.get(key, 0)
+            if time.time() - last_alert < 300:
+                return  # already alerted recently
+            self._silent_alert_at[key] = time.time()
+            self._bump("receive_silent_speaking")
+            self._set_error("speaking seen but zero audio frames")
+            print(f"[voice] SILENT-SPEAKING: user {user_id} in guild "
+                  f"{guild_id} spoke but no frames arrived — "
+                  "re-attaching sink")
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                self.force_relisten(guild)
+                await self._post_voice_error(
+                    guild,
+                    "⚠️ Ami tomake shunte parchi na — voice receive-e "
+                    "problem hocche. Sink-ta abar lagalam, abar bolo.")
+        except Exception as exc:
+            print(f"[voice] speaking check error: {exc}")
 
     async def on_bot_voice_state(self, member, before, after):
         """The bot itself moved / got disconnected — rejoin if kicked."""
@@ -608,6 +919,9 @@ class VoiceChat:
             vc = self._vcs.get(guild.id)
             if vc is not None:
                 self._ensure_listening(guild, vc)
+                # Bot moved into a channel — members already there never
+                # fire a join event for us. Greet them (background).
+                asyncio.create_task(self._greet_present(guild))
 
     async def _rejoin_soon(self, guild):
         await asyncio.sleep(REJOIN_DELAY_SECONDS)
@@ -618,7 +932,12 @@ class VoiceChat:
             print(f"[voice] rejoin failed in {guild.name}: {exc}")
 
     async def _watchdog(self):
-        """Every 30s: make sure we are still in General voice."""
+        """Every 30s: make sure we are still in General voice AND listening.
+
+        The old watchdog only checked is_connected() — a dead reader
+        thread leaves the bot "connected" but deaf forever. Now it also
+        checks is_listening() and re-attaches the sink when needed.
+        """
         while True:
             await asyncio.sleep(WATCHDOG_SECONDS)
             try:
@@ -633,6 +952,17 @@ class VoiceChat:
                         connected = False
                     if not connected:
                         await self.ensure_connected(guild)
+                        continue
+                    try:
+                        listening = bool(vc.is_listening())
+                    except Exception:
+                        listening = False
+                    if not listening:
+                        print(f"[voice] watchdog: connected but NOT "
+                              f"listening in {guild.name} — re-attaching")
+                        self._set_error("watchdog: connected, not listening")
+                        self.force_relisten(guild, vc)
+                self._push_status()
             except Exception as exc:
                 print(f"[voice] watchdog error: {exc}")
 
@@ -651,6 +981,7 @@ class VoiceChat:
                     for user_id, wav in sink.take_finished():
                         try:
                             self._queue.put_nowait((guild_id, user_id, wav))
+                            self._bump("turns_finalized")
                         except asyncio.QueueFull:
                             print("[voice] turn queue full — dropping a turn")
             except Exception as exc:
@@ -690,13 +1021,32 @@ class VoiceChat:
             transcript, gemini_agent = await asyncio.to_thread(
                 understand_voice, wav_bytes, _AGENT_LINES)
         except GeminiError as exc:
+            # FAIL-LOUD: an understand error used to return silently —
+            # the user spoke and got nothing. Say so in text instead.
             print(f"[voice] understand failed: {exc}")
+            self._bump("understand_failed")
+            self._set_error(f"understand failed: {exc}")
+            await self._post_voice_error(
+                guild, "⚠️ Voice Agent sunte parlam na — abar bolo.")
             return
         except Exception as exc:
             print(f"[voice] understand error: {exc}")
+            self._bump("understand_failed")
+            self._set_error(f"understand error: {exc}")
+            await self._post_voice_error(
+                guild, "⚠️ Voice Agent sunte parlam na — abar bolo.")
             return
         if not transcript:
+            # The model heard noise it could not transcribe. Count it;
+            # only bother the user in text when the utterance was long
+            # enough to be real speech (> ~1.5s of audio).
+            self._bump("turns_unintelligible")
+            if len(wav_bytes) > 48000:
+                await self._post_voice_error(
+                    guild, "⚠️ Sunlam kintu bujhlam na — abar ektu "
+                    "jore bolo.")
             return
+        self._bump("understand_ok")
         # Scheduling by voice ("schedule ... tomorrow 10am") is handled
         # before the name-call rule — a schedule request may not name an
         # agent at all. Handled -> done; "need_time" -> asked already.
@@ -709,6 +1059,15 @@ class VoiceChat:
                 print(f"[voice] schedule voice error: {exc}")
         agent = detect_agent(transcript)
         if agent is None:
+            if addresses_bot(transcript):
+                # The user called the BOT by name ("Aigent") — the old
+                # rule stayed silent here because no AGENT was named,
+                # which is exactly "called by name, no reply". Never
+                # silence: greet + ask which agent they want.
+                print(f"[voice] heard {member.display_name}: "
+                      f"'{transcript[:80]}' -> bot itself (Aigent)")
+                await self._answer_as_bot(guild, member)
+                return
             # Nobody called an agent by name — stay silent, do not butt in.
             print(f"[voice] heard {member.display_name}: "
                   f"'{transcript[:80]}' — no agent called, staying silent")
@@ -729,9 +1088,11 @@ class VoiceChat:
                 agent_key=agent.key)
         except Exception as exc:
             print(f"[voice] reply failed: {exc}")
+            self._set_error(f"reply-gen failed: {exc}")
             await self._reply_fallback(guild, agent)
             return
         if not reply:
+            self._set_error("reply-gen returned empty")
             await self._reply_fallback(guild, agent)
             return
         reply = reply.strip()[:600]
@@ -749,6 +1110,7 @@ class VoiceChat:
                                    agent_key=agent.key)
         if not spoken:
             # Voice failed — the answer still reaches the user as text.
+            self._set_error("reply TTS/playback failed — posted as text")
             try:
                 from bot import _target_channel, send_as_agent
                 channel = await _target_channel(guild)
@@ -756,6 +1118,36 @@ class VoiceChat:
                     await send_as_agent(channel, agent, reply)
             except Exception as exc:
                 print(f"[voice] text fallback failed: {exc}")
+
+    async def _answer_as_bot(self, guild, member):
+        """Reply when the user called the BOT itself ("Aigent").
+
+        Short spoken greeting asking which agent they want, in the
+        bot's voice (Sulafat — the Voice Agent's voice). If speaking
+        fails, post the team list as text instead — never silence.
+        """
+        from personas import BY_KEY
+        voice_agent = BY_KEY["voice"]
+        line = _BOT_GREET_LINE.format(name=member.display_name)
+        spoken = False
+        try:
+            spoken = await self._speak(guild, line, voice_agent.voice,
+                                       agent_key="voice")
+        except Exception as exc:
+            print(f"[voice] bot-name greeting failed: {exc}")
+            self._set_error(f"bot-name greeting failed: {exc}")
+        if spoken:
+            return
+        try:
+            from bot import _target_channel
+            from routing import agents_list_text
+            channel = await _target_channel(guild)
+            if channel is not None:
+                await channel.send(
+                    f"👋 Hey {member.mention}! Ami **Aigent** — kon "
+                    f"agent-ke chao?\n" + agents_list_text())
+        except Exception as exc:
+            print(f"[voice] bot-name text fallback failed: {exc}")
 
     async def _reply_fallback(self, guild, agent):
         """Reply generation failed — never leave the user hanging.
@@ -945,16 +1337,16 @@ class VoiceChat:
         """Speak `text` in `voice` on the guild's voice client."""
         if not text:
             return False
-        try:
-            audio, _model = await asyncio.to_thread(
-                generate_speech, text, voice, agent_key=agent_key)
-        except Exception as exc:
-            print(f"[voice] TTS failed: {exc}")
-            return False
+        audio = await self._tts(text, voice, agent_key=agent_key)
         if not audio:
             print("[voice] TTS returned no audio")
             return False
-        return await self._play_audio(guild, audio)
+        played = await self._play_audio(guild, audio)
+        if played:
+            self._bump("replies_spoken")
+        else:
+            self._set_error("playback failed (ffmpeg/vc)")
+        return played
 
     async def play_text(self, guild, text, voice, agent_key=None):
         """Play a short text (e.g. a join greeting) on the voice client."""
@@ -1004,5 +1396,6 @@ def status():
         out = {"voice_connected": False, "voice_channel": None,
                "voice_selftest": "not_run"}
         out.update(_caps())
+        out.update(_ZERO_COUNTERS)
         return out
     return _manager.status()
