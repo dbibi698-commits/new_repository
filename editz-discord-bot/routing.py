@@ -2,17 +2,74 @@
 """
 Pure routing logic — no discord import, so the test harness can check it
 offline. Rules (user's rule): ONLY the agent called BY NAME answers,
-in its own style. The full agent name is the wake word — a bare word
-like "research" alone does NOT wake anyone.
+in its own style.
+
+Wake words — an agent wakes when ANY of its aliases appears in the
+message (first-mentioned wins):
+  * the full name ("Research Agent")
+  * the short key word ("research", "script", "voice", "visual",
+    "editor", "dm")
+  * the Bangla-script name ("রিসার্চ", "স্ক্রিপ্ট", "ভয়েস", "ভিজুয়াল",
+    "এডিটর", "ডিএম"), with or without "এজেন্ট"
+
+A message with no agent name gets no agent reply. Replying to an
+agent's message routes the follow-up to that same agent.
 """
 
 import re
 
-from personas import AGENTS, BY_NAME
+from personas import AGENTS, BY_KEY, BY_NAME
+
+# agent key -> wake-word aliases (lowercase; Bangla has no case).
+# Longest first inside each list so the full name wins over the short
+# word when both start at the same position.
+ALIASES = {
+    "research": ["research agent", "research", "রিসার্চ এজেন্ট", "রিসার্চ"],
+    "script": ["script agent", "script", "স্ক্রিপ্ট এজেন্ট", "স্ক্রিপ্ট"],
+    "voice": ["voice agent", "voice", "ভয়েস এজেন্ট", "ভয়েস"],
+    "visual": ["visual agent", "visual", "ভিজুয়াল এজেন্ট", "ভিজুয়াল"],
+    "editor": ["editor agent", "editor", "এডিটর এজেন্ট", "এডিটর"],
+    "dm": ["dm agent", "dm", "ডিএম এজেন্ট", "ডিএম"],
+}
+
+# Flat list of (alias, agent), longest alias first (tie-break so a full
+# name beats its short word at the same position).
+_ALIAS_LIST = sorted(
+    ((alias, agent) for agent in AGENTS for alias in ALIASES[agent.key]),
+    key=lambda pair: -len(pair[0]),
+)
 
 
 def _normalize(text):
-    return re.sub(r"[-_]+", " ", (text or "").lower())
+    # One char -> one space, so match spans in the normalized text line
+    # up exactly with the original text (clean_question strips by span).
+    return re.sub(r"[-_]", " ", (text or "").lower())
+
+
+def _find_wake(text):
+    """Return (agent, alias, start, end) for the first wake word in text.
+
+    The match is found on the normalized text; start/end are positions in
+    that normalized text (same length as the original for the aliases we
+    use, because normalization only lowercases and turns [-_] into spaces
+    of the same length — so the span also works on the original text).
+    Returns None when no wake word is present.
+    """
+    norm = _normalize(text)
+    best = None  # (pos, -len(alias), agent, alias, end)
+    for alias, agent in _ALIAS_LIST:
+        # The space inside an alias matches one-or-more whitespace, so
+        # "Voice--Agent" / "Voice  Agent" still match "voice agent".
+        pattern = (r"\b" + re.escape(alias).replace(r"\ ", r"\s+") + r"\b")
+        m = re.search(pattern, norm)
+        if m:
+            cand = (m.start(), -len(alias), agent, alias, m.end())
+            if best is None or cand[:2] < best[:2]:
+                best = cand
+    if best is None:
+        return None
+    _pos, _neglen, agent, alias, end = best
+    return agent, alias, _pos, end
 
 
 def detect_agent(text, reply_to_name=None):
@@ -20,34 +77,33 @@ def detect_agent(text, reply_to_name=None):
     Return the Agent called by name in `text`, or None.
     - reply_to_name: if the message replies to an agent's message, that
       agent answers the follow-up (checked first).
-    - Otherwise the FIRST full agent name mentioned wins.
+    - Otherwise the FIRST wake word mentioned wins.
     """
     if reply_to_name:
         cleaned = re.sub(r"^[^\w]*", "", reply_to_name.strip()).strip().lower()
         agent = BY_NAME.get(cleaned)
         if agent:
             return agent
-    norm = _normalize(text)
-    best = None
-    best_pos = None
-    for agent in AGENTS:
-        m = re.search(r"\b" + re.escape(agent.name.lower()) + r"\b", norm)
-        if m and (best_pos is None or m.start() < best_pos):
-            best, best_pos = agent, m.start()
-    return best
+    found = _find_wake(text)
+    return found[0] if found else None
 
 
 def clean_question(text, agent):
-    """Remove the agent's name from the question; '' means 'just say hi'."""
+    """Remove the agent's wake word from the question; '' means 'just say hi'."""
     if not agent:
         return (text or "").strip()
-    norm = _normalize(text)
-    # Find the name in the ORIGINAL text (case-insensitive).
-    m = re.search(re.escape(agent.name), text or "", re.IGNORECASE)
-    if not m:
-        m = re.search(agent.name.replace(" ", r"[-_ ]"), text or "", re.IGNORECASE)
-    if m:
-        text = text[:m.start()] + text[m.end():]
+    found = _find_wake(text)
+    if found and found[0] is agent:
+        _agent, _alias, start, end = found
+        text = text[:start] + text[end:]
+    else:
+        # Fallback: strip the full name (old behavior) if present.
+        m = re.search(re.escape(agent.name), text or "", re.IGNORECASE)
+        if not m:
+            m = re.search(agent.name.replace(" ", r"[-_ ]"), text or "",
+                          re.IGNORECASE)
+        if m:
+            text = text[:m.start()] + text[m.end():]
     text = re.sub(r"^[\s:,\-–—]+", "", text.strip())
     text = re.sub(r"[\s:,\-–—]+$", "", text.strip())
     return text.strip()
@@ -61,6 +117,8 @@ def agents_list_text():
         "",
         "👉 Naam dhore dako, sei agent-i uttor dibe — jemon:",
         "`Research Agent, fitness niche-e 5-ta reel idea dao`",
+        "`Voice Agent, script-ta voice-ready koro`",
+        "`DM Agent, STYLE keyword-er DM setup likho`",
         "",
         "Commands: `!agents` • `!reel <topic>` • `!greet` • `!help`",
     ]

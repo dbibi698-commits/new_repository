@@ -52,6 +52,11 @@ for key, word in [("research", "pattern"), ("script", "hook"),
           word.lower() in BY_KEY[key].system.lower())
 check("no agent claims to be human",
       all("never claim to be a human" in a.system.lower() for a in AGENTS))
+check("base wants human-like short replies",
+      all("real human friend" in a.system.lower() for a in AGENTS))
+check("base caps voice replies (~600 chars, 1-3 sentences)",
+      all("1-3 short sentences" in a.system and "600" in a.system
+          for a in AGENTS))
 
 # ---------------------------------------------------------------- routing
 print("== routing ==")
@@ -62,8 +67,30 @@ check("exact name", detect_agent("Research Agent, idea dao") is BY_KEY["research
 check("in-sentence", detect_agent("please Script Agent script likho") is BY_KEY["script"])
 check("case-insensitive", detect_agent("VOICE AGENT voice ready koro") is BY_KEY["voice"])
 check("dash form", detect_agent("research-agent: niche bolo") is BY_KEY["research"])
-check("bare word does NOT wake", detect_agent("research koro") is None)
-check("bare 'script' does NOT wake", detect_agent("script chai") is None)
+check("short word wakes (research)", detect_agent("research koro") is BY_KEY["research"])
+check("short word wakes (script)", detect_agent("script chai") is BY_KEY["script"])
+check("short word wakes (voice)", detect_agent("Voice, script ready koro") is BY_KEY["voice"])
+check("short word wakes (visual)", detect_agent("Visual, prompt dao") is BY_KEY["visual"])
+check("short word wakes (editor)", detect_agent("Editor, plan dao") is BY_KEY["editor"])
+check("short word wakes (dm)", detect_agent("DM, setup likho") is BY_KEY["dm"])
+check("Bangla full name wakes (voice)", detect_agent("ভয়েস এজেন্ট, বলো") is BY_KEY["voice"])
+check("Bangla full name wakes (visual)", detect_agent("ভিজুয়াল এজেন্ট, বলো") is BY_KEY["visual"])
+check("Bangla full name wakes (editor)", detect_agent("এডিটর এজেন্ট, বলো") is BY_KEY["editor"])
+check("Bangla full name wakes (dm)", detect_agent("ডিএম এজেন্ট, বলো") is BY_KEY["dm"])
+check("Bangla full name wakes (research)", detect_agent("রিসার্চ এজেন্ট, বলো") is BY_KEY["research"])
+check("Bangla full name wakes (script)", detect_agent("স্ক্রিপ্ট এজেন্ট, বলো") is BY_KEY["script"])
+check("Bangla short word wakes (voice)", detect_agent("ভয়েস, বলো") is BY_KEY["voice"])
+check("Bangla short word wakes (dm)", detect_agent("ডিএম, বলো") is BY_KEY["dm"])
+check("Bangla short word wakes (editor)", detect_agent("এডিটর, বলো") is BY_KEY["editor"])
+check("first short name wins",
+      detect_agent("DM bolo, Voice pore") is BY_KEY["dm"])
+check("clean_question strips short name",
+      clean_question("Voice, script ready koro", BY_KEY["voice"])
+      == "script ready koro")
+check("clean_question strips Bangla name",
+      clean_question("ভয়েস এজেন্ট, বলো", BY_KEY["voice"]) == "বলো")
+check("clean_question strips Bangla short name",
+      clean_question("ডিএম, সেটআপ লিখো", BY_KEY["dm"]) == "সেটআপ লিখো")
 check("random text no match", detect_agent("hello everyone") is None)
 check("first name wins",
       detect_agent("DM Agent bolo, Research Agent pore") is BY_KEY["dm"])
@@ -256,6 +283,145 @@ with urllib.request.urlopen("http://127.0.0.1:18765/") as r:
 with urllib.request.urlopen("http://127.0.0.1:18765/health") as r:
     check("GET /health -> ok json",
           r.status == 200 and json.loads(r.read())["status"] == "ok")
+from keepalive import set_status
+set_status(voice_connected=True, voice_channel="general", mode="full")
+with urllib.request.urlopen("http://127.0.0.1:18765/health") as r:
+    data = json.loads(r.read())
+    check("GET /health json has voice_connected/channel/mode",
+          data.get("voice_connected") is True
+          and data.get("voice_channel") == "general"
+          and data.get("mode") == "full")
+set_status(voice_connected=False, voice_channel=None, mode="limited")
+
+# ---------------------------------------------------------------- gemini voice
+print("== gemini voice (mocked) ==")
+import base64 as _b64
+
+AGENT_LINES = ["Research Agent — test", "Voice Agent — test"]
+
+
+def fake_voice_ok(url, json=None, timeout=None):
+    payload = {"transcript": "Voice Agent, hello",
+               "agent": "Voice Agent",
+               "reply": "Hey! Sun raha hoon."}
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"text": "```json\n" + json_lib.dumps(payload) + "\n```"}]}}]})
+
+
+import json as json_lib
+G.requests.post = fake_voice_ok
+t, a, r = G.understand_voice(b"fake-wav-bytes", AGENT_LINES)
+check("voice understand returns transcript+agent+reply",
+      t == "Voice Agent, hello" and a == "Voice Agent"
+      and r == "Hey! Sun raha hoon.")
+voice_body = {}
+orig_post = G.requests.post
+
+
+def fake_voice_capture(url, json=None, timeout=None):
+    voice_body.update(json or {})
+    return fake_voice_ok(url, json, timeout)
+
+
+G.requests.post = fake_voice_capture
+G.understand_voice(b"fake-wav-bytes", AGENT_LINES)
+parts = voice_body["contents"][0]["parts"]
+check("voice request has audio/wav inlineData + text instruction",
+      parts[0]["inlineData"]["mimeType"] == "audio/wav"
+      and parts[0]["inlineData"]["data"] == _b64.b64encode(
+          b"fake-wav-bytes").decode()
+      and "transcript" in parts[1]["text"])
+check("voice request has no banned params",
+      not any(k in json_lib.dumps(voice_body)
+              for k in ("temperature", "top_p", "top_k", "thinking_budget")))
+
+
+def fake_voice_404_then_ok(url, json=None, timeout=None):
+    model = url.split("/models/")[1].split(":")[0]
+    if model == "gemini-3.8-flash":
+        return FakeResp(404, {"error": {"message": "nope"}})
+    return fake_voice_ok(url, json, timeout)
+
+
+G.requests.post = fake_voice_404_then_ok
+t, a, r = G.understand_voice(b"fake-wav-bytes", AGENT_LINES)
+check("voice 404 falls back to second model",
+      t == "Voice Agent, hello" and a == "Voice Agent")
+
+
+def fake_voice_garbage(url, json=None, timeout=None):
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"text": "not json at all"}]}}]})
+
+
+G.requests.post = fake_voice_garbage
+t, a, r = G.understand_voice(b"fake-wav-bytes", AGENT_LINES)
+check("voice garbage reply -> silent (empty transcript/agent/reply)",
+      (t, a, r) == ("", None, ""))
+G.requests.post = orig_post
+
+# ---------------------------------------------------------------- voice pipeline
+print("== voice pipeline (offline) ==")
+import array as _array
+import wave as _wave
+import io as _io
+import voice_chat as VC
+
+check("voice on by default", VC.voice_enabled() is True)
+os.environ["VOICE_ENABLED"] = "0"
+check("VOICE_ENABLED=0 turns voice off", VC.voice_enabled() is False)
+os.environ.pop("VOICE_ENABLED", None)
+
+# synthetic 0.5s of 48kHz stereo s16le PCM (constant tone, peak 4000)
+_samp = _array.array("h", [4000, 4000] * (48000 // 2))
+_pcm = _samp.tobytes()
+check("pcm fixture is 0.5s stereo", len(_pcm) == 48000 * 2 * 2 // 2)
+_wav = VC.build_wav(_pcm)
+_wf = _wave.open(_io.BytesIO(_wav), "rb")
+check("build_wav -> 16kHz mono wav",
+      _wf.getnchannels() == 1 and _wf.getframerate() == 16000)
+check("build_wav keeps 0.5s duration",
+      abs(_wf.getnframes() / 16000 - 0.5) < 0.01)
+check("wav_peak detects loud audio", VC.wav_peak(_pcm) == 4000)
+check("wav_peak of silence is 0", VC.wav_peak(b"\x00" * 3840) == 0)
+check("build_wav of empty is empty", VC.build_wav(b"") == b"")
+
+
+class _FakeUser:
+    def __init__(self, uid, bot=False):
+        self.id = uid
+        self.bot = bot
+
+
+class _FakeData:
+    def __init__(self, pcm):
+        self.pcm = pcm
+
+
+_sink = VC.ListenSink()
+_frame = b"\x10\x27" * 1920  # 20ms frame, peak 10000
+_sink._on_audio(_FakeUser(111), _FakeData(_frame))
+import time as _time
+check("sink ignores bot users",
+      (lambda s: (s._on_audio(_FakeUser(222, bot=True), _FakeData(_frame)),
+                  len(s._buffers) == 1)[1])(_sink))
+# feed 0.5s of audio for user 111 (25 frames), then silence 1.5s
+for _ in range(24):
+    _sink._on_audio(_FakeUser(111), _FakeData(_frame))
+_done = _sink.take_finished(now=_time.time() + 1.5)
+check("sink finalizes after 1s silence",
+      len(_done) == 1 and _done[0][0] == 111)
+_wf2 = _wave.open(_io.BytesIO(_done[0][1]), "rb")
+check("finalized wav is ~0.5s mono 16kHz",
+      _wf2.getnchannels() == 1 and _wf2.getframerate() == 16000
+      and abs(_wf2.getnframes() / 16000 - 0.5) < 0.05)
+# short blip (<0.4s) is discarded, not finalized
+_sink._on_audio(_FakeUser(333), _FakeData(_frame))
+_done2 = _sink.take_finished(now=_time.time() + 3.0)
+check("short blip discarded", _done2 == [])
+check("sink clear empties buffers",
+      (lambda s: (s._on_audio(_FakeUser(444), _FakeData(_frame)),
+                  s.clear(), len(s._buffers) == 0)[2])(_sink))
 
 # ---------------------------------------------------------------- summary
 print(f"\n{passed} passed, {failed} failed")

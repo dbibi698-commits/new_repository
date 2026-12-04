@@ -1,11 +1,12 @@
 # Render — free web service. The bot runs here 24/7 (see README for the
 # free-tier sleep rule + how to keep it awake with UptimeRobot).
+# Voice needs ffmpeg (speaking) + libopus0 (voice receive/send) from apt.
 services:
   - type: web
     name: editz-agents-discord
     env: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: apt-get update && apt-get install -y ffmpeg libopus0 && pip install -r requirements.txt
     startCommand: python bot.py
     envVars:
       - key: DISCORD_TOKEN
@@ -15,4 +16,4 @@ services:
       - key: CHANNEL_ID
         sync: false
       - key: VOICE_ENABLED
-        value: "0"
+        value: "1"

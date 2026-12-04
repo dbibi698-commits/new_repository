@@ -5,10 +5,12 @@ Tiny keep-alive web server (stdlib only, no Flask needed).
 Render free web services need an HTTP port, and they sleep after ~15 min
 with no traffic. This serves:
   GET /       -> 200 "Editz Agents bot is running"
-  GET /health -> 200 {"status": "ok", ...}
+  GET /health -> 200 JSON {"status": "ok", "bot": ..., "voice_connected": ...,
+                          "voice_channel": ..., "mode": "full"|"limited"}
 
 Point a free UptimeRobot monitor at this URL every 5 minutes to keep the
 bot awake on the free tier. Runs in a background thread next to the bot.
+The bot updates the status via set_status() (thread-safe).
 """
 
 import json
@@ -17,12 +19,22 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _started = False
+_status = {"voice_connected": False, "voice_channel": None, "mode": "limited"}
+_status_lock = threading.Lock()
+
+
+def set_status(**kwargs):
+    """Update /health fields from the bot (voice state, intents mode)."""
+    with _status_lock:
+        _status.update({k: v for k, v in kwargs.items() if k in _status})
 
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
-            body = json.dumps({"status": "ok", "bot": "editz-agents"}).encode()
+            with _status_lock:
+                body = json.dumps({"status": "ok", "bot": "editz-agents",
+                                   **_status}).encode()
             self._send(200, "application/json", body)
         else:
             body = b"Editz Agents bot is running - 6 agents online"

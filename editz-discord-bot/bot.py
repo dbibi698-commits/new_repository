@@ -9,9 +9,9 @@ FIRST-CLASS FEATURE — JOIN GREETING:
   1. A member JOINS the server  -> all 6 agents greet them by name in the
      agents text channel (each in its own voice, staggered like a team).
   2. A member JOINS a voice channel -> the agents greet them in the text
-     channel again ("welcome back"), and — if VOICE_ENABLED=1 and ffmpeg
-     is on the host — the bot also joins the voice channel and SPEAKS a
-     greeting, then leaves.
+     channel again ("welcome back"), and — if they joined the channel
+     the bot is sitting in — the bot also SPEAKS a greeting there (the
+     bot lives in General voice, see voice_chat.py).
   3. `!greet` replays the greeting any time (for testing).
 
 CALLING: type the agent's FULL name, e.g.
@@ -19,12 +19,21 @@ CALLING: type the agent's FULL name, e.g.
 Only THAT agent replies, in its own style. Replying to an agent's message
 also routes to that same agent. `!reel <topic>` runs the full One-Reel Flow
 (research -> script -> voice -> visual -> editor -> dm).
+Short names ("Voice", "DM") and Bangla names ("ভয়েস", "ডিএম") also wake
+their agent. A message with no agent name gets no agent reply.
+
+VOICE (real-human voice chat, see voice_chat.py): the bot JOINS the
+server's General voice channel on startup and STAYS there, listens to
+real speech and replies BY VOICE — only the agent whose name is called
+speaks, in their own voice, in 1-3 short sentences. Voice is ON by
+default; only VOICE_ENABLED=0 turns it off.
 
 Env vars (see .env.example):
   DISCORD_TOKEN   (required)  bot token from discord.com/developers
   GEMINI_API_KEY  (required)  user's own free Gemini key (AI Studio)
   CHANNEL_ID      (optional)  text channel id for the agents (else auto)
-  VOICE_ENABLED   (optional)  "1" = speak the voice-join greeting
+  VOICE_ENABLED   (optional)  "0" = voice off (default: on)
+  VOICE_CHANNEL_ID (optional) pin a voice channel id (else #general)
 """
 
 import asyncio
@@ -37,10 +46,10 @@ import discord
 from discord.ext import commands
 
 from gemini import GeminiError, generate_text
-from keepalive import start_keepalive
+from keepalive import set_status as set_health_status, start_keepalive
 from personas import AGENTS, BY_KEY
 from routing import REEL_CHAIN, agents_list_text, clean_question, detect_agent
-from voice_greeting import speak_greeting, voice_available
+import voice_chat
 
 # ---------------------------------------------------------------- config
 
@@ -128,6 +137,7 @@ else:
 intents.members = _members_ok        # needed for the join greeting
 intents.message_content = _message_ok  # needed to read names in messages
 intents.voice_states = True          # needed for the voice-join greeting
+MODE = "full" if (_members_ok and _message_ok) else "limited"
 if _members_ok and _message_ok:
     print("[intents] privileged intents ON — full features")
 else:
@@ -135,6 +145,7 @@ else:
           "online, voice-join greetings only; enable Server Members + "
           "Message Content intents in discord.com/developers for name-call "
           "+ join greetings")
+set_health_status(mode=MODE)
 
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 bot.remove_command("help")
@@ -192,19 +203,28 @@ async def send_as_agent(channel, agent, content):
 
     Fallback (no webhook permission): an embed from the bot with the
     agent's name, colour and avatar — still clearly that agent.
+    Last resort: a plain message. A send failure must NEVER raise —
+    it is logged and the bot keeps going.
     """
-    content = content[:1900]  # keep under Discord's 2000-char limit
-    wh = await _webhook_for(channel)
-    if wh is not None:
+    content = (content or "")[:1900]  # keep under Discord's 2000-char limit
+    try:
+        wh = await _webhook_for(channel)
+        if wh is not None:
+            try:
+                await wh.send(content, username=agent.display_name,
+                              avatar_url=agent.avatar_url)
+                return
+            except discord.HTTPException:
+                pass
+        embed = discord.Embed(description=content, color=agent.color)
+        embed.set_author(name=agent.display_name, icon_url=agent.avatar_url)
+        await channel.send(embed=embed)
+    except Exception as exc:
+        print(f"[send] {agent.name} reply failed ({exc}) — plain fallback")
         try:
-            await wh.send(content, username=agent.display_name,
-                          avatar_url=agent.avatar_url)
-            return
-        except discord.HTTPException:
-            pass
-    embed = discord.Embed(description=content, color=agent.color)
-    embed.set_author(name=agent.display_name, icon_url=agent.avatar_url)
-    await channel.send(embed=embed)
+            await channel.send(f"{agent.display_name}: {content}")
+        except Exception as exc2:
+            print(f"[send] plain fallback also failed ({exc2})")
 
 
 async def ask_agent(channel, agent, question):
@@ -216,6 +236,9 @@ async def ask_agent(channel, agent, question):
                 generate_text, question, agent.system)
     except GeminiError as exc:
         reply = f"⚠️ {exc}"
+    except Exception as exc:
+        print(f"[ask] {agent.name} failed ({exc})")
+        reply = "⚠️ Ektu pore abar try koro — ami ekhon uttor dite parlam na."
     await send_as_agent(channel, agent, reply)
     return reply
 
@@ -229,16 +252,23 @@ async def greet_member(guild, member, kind="join"):
     kind="voice"       -> member just joined a voice channel
     kind="replay"      -> !greet command
     """
-    channel = await _target_channel(guild)
+    try:
+        channel = await _target_channel(guild)
+    except Exception as exc:
+        print(f"[greet] no target channel ({exc})")
+        return
     if channel is None:
         return
     mention = member.mention
-    if kind == "voice":
-        await channel.send(
-            f"🎧 {mention} voice channel-e elo! Team ready — naam dhore dako! 👇")
-    elif kind == "join":
-        await channel.send(
-            f"🎉 {mention} server-e elo! **Editz Agents** team tomake welcome janacche 👇")
+    try:
+        if kind == "voice":
+            await channel.send(
+                f"🎧 {mention} voice channel-e elo! Team ready — naam dhore dako! 👇")
+        elif kind == "join":
+            await channel.send(
+                f"🎉 {mention} server-e elo! **Editz Agents** team tomake welcome janacche 👇")
+    except Exception as exc:
+        print(f"[greet] header send failed ({exc}) — still greeting")
     for agent in AGENTS:
         text = (agent.greeting if kind != "voice" else agent.welcome_back)
         await send_as_agent(channel, agent, text.format(mention=mention))
@@ -253,28 +283,50 @@ async def on_member_join(member):
 
 @bot.event
 async def on_voice_state_update(member, before, after):
+    # The bot itself moved / got disconnected -> voice_chat rejoins.
+    if member.id == bot.user.id:
+        try:
+            manager = voice_chat.get_manager(bot)
+            if manager is not None:
+                await manager.on_bot_voice_state(member, before, after)
+        except Exception as exc:
+            print(f"[voice] bot voice-state error: {exc}")
+        return
     # Only a fresh JOIN (was in no voice channel, now in one).
     if before.channel is None and after.channel is not None:
         print(f"[voice-join] {member} joined voice #{after.channel.name}")
         await greet_member(member.guild, member, kind="voice")
-        # Optional spoken greeting (needs VOICE_ENABLED=1 + ffmpeg).
-        if voice_available():
-            spoken = await speak_greeting(
-                bot, after.channel,
-                "Namaste! Editz Agents team ekhane. Research, Script, Voice, "
-                "Visual, Editor, DM — jaar naam dhore dakbe, sei uttor dibe!",
-                voice="Aoede",
-            )
-            print(f"[voice-greet] spoken={spoken}")
+        # Spoken greeting — only if the member joined the channel the bot
+        # is sitting in. The bot stays in General voice, never chases.
+        try:
+            manager = voice_chat.get_manager(bot)
+            if manager is not None and manager.is_in_channel(
+                    member.guild, after.channel):
+                spoken = await manager.play_text(
+                    member.guild,
+                    "Namaste! Editz Agents team ekhane. Research, Script, "
+                    "Voice, Visual, Editor, DM — jaar naam dhore dakbe, "
+                    "sei uttor dibe!",
+                    "Aoede",
+                )
+                print(f"[voice-greet] spoken={spoken}")
+        except Exception as exc:
+            print(f"[voice-greet] error: {exc}")
 
 
 @bot.event
 async def on_ready():
     print(f"[ready] logged in as {bot.user} (id {bot.user.id})")
-    print(f"[ready] in {len(bot.guilds)} server(s); "
-          f"voice greeting available: {voice_available()}")
+    print(f"[ready] in {len(bot.guilds)} server(s)")
     await bot.change_presence(activity=discord.Game(
         name="6 agents • naam dhore dako 🎙️"))
+    # Join General voice and stay there. Voice must never break startup
+    # or text replies, so this is fully guarded.
+    try:
+        await voice_chat.start(bot)
+        set_health_status(**voice_chat.status())
+    except Exception as exc:
+        print(f"[voice] start failed (text still works): {exc}")
 
 
 # ---------------------------------------------------------------- messages: call by name
@@ -305,7 +357,17 @@ async def on_message(message):
             return
         _last_call[message.author.id] = now
         question = clean_question(text, agent)
-        await ask_agent(message.channel, agent, question)
+        try:
+            await ask_agent(message.channel, agent, question)
+        except Exception as exc:
+            # A reply failure must never kill the event loop.
+            print(f"[on_message] reply failed ({exc})")
+            try:
+                await message.channel.send(
+                    "⚠️ Ektu pore abar try koro — ami ekhon uttor dite "
+                    "parlam na.")
+            except Exception:
+                pass
         return
 
     # @-mention the bot with no agent name -> show the team list.
