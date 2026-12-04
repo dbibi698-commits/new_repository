@@ -30,6 +30,7 @@ Env vars (see .env.example):
 import asyncio
 import os
 import re
+import requests
 import time
 
 import discord
@@ -62,10 +63,64 @@ TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0") or 0)
 COOLDOWN_SECONDS = 8  # per user, between agent replies
 
+# ---------------------------------------------------------------- intents
+# Privileged gateway intents (members + message_content) must be enabled in
+# the developer portal (Bot -> Privileged Gateway Intents) AND requested
+# here. If the portal has them OFF, discord.py raises
+# PrivilegedIntentsRequired at login and the process exits -> crash loop
+# (Render /health 502, bot never shows online). So BEFORE building the bot
+# we ask Discord which intents this application actually has enabled
+# (applications/@me flags bitfield) and request only those. Result: the bot
+# comes ONLINE even with intents off (limited mode: voice-join greetings
+# still work; name-call + member-join greetings need the intents). If the
+# probe fails for any reason, fall back to requesting BOTH intents (the
+# previous behavior) and let discord.py raise clearly if the portal
+# really has them off.
+
+GATEWAY_GUILD_MEMBERS_FLAG = 1 << 14    # 16384
+GATEWAY_MESSAGE_CONTENT_FLAG = 1 << 18  # 262144
+
+
+def _probe_privileged_intents(token):
+    """Return (members_enabled, message_content_enabled) for this app.
+
+    Reads the application's own flags via Discord's API. Any failure
+    (network, non-200, bad payload) -> (True, True): request both intents,
+    i.e. the previous behavior. Never logs the token.
+    """
+    try:
+        resp = requests.get(
+            "https://discord.com/api/v10/applications/@me",
+            headers={"Authorization": f"Bot {token}"},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            print(f"[intents] probe HTTP {resp.status_code} — "
+                  "defaulting to both intents")
+            return True, True
+        flags = int(resp.json().get("flags", 0))
+        return (bool(flags & GATEWAY_GUILD_MEMBERS_FLAG),
+                bool(flags & GATEWAY_MESSAGE_CONTENT_FLAG))
+    except Exception as exc:  # network error, bad JSON, ...
+        print(f"[intents] probe failed ({exc}) — defaulting to both intents")
+        return True, True
+
+
 intents = discord.Intents.default()
-intents.members = True          # needed for the join greeting
-intents.message_content = True  # needed to read names in messages
-intents.voice_states = True     # needed for the voice-join greeting
+if TOKEN:
+    _members_ok, _message_ok = _probe_privileged_intents(TOKEN)
+else:
+    _members_ok, _message_ok = True, True  # no token (tests): defaults
+intents.members = _members_ok        # needed for the join greeting
+intents.message_content = _message_ok  # needed to read names in messages
+intents.voice_states = True          # needed for the voice-join greeting
+if _members_ok and _message_ok:
+    print("[intents] privileged intents ON — full features")
+else:
+    print("[intents] privileged intents OFF in portal — limited mode: "
+          "online, voice-join greetings only; enable Server Members + "
+          "Message Content intents in discord.com/developers for name-call "
+          "+ join greetings")
 
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 bot.remove_command("help")
@@ -306,4 +361,13 @@ if __name__ == "__main__":
             "ar env var DISCORD_TOKEN-e boshao (README.md dekho)."
         )
     start_keepalive()  # HTTP health endpoint for Render / UptimeRobot
-    bot.run(TOKEN)
+    try:
+        bot.run(TOKEN)
+    except discord.PrivilegedIntentsRequired:
+        # Genuine error state, NOT masked: log clearly, then exit.
+        print("[intents] LOGIN FAILED: privileged intents requested but NOT "
+              "enabled in discord.com/developers (Bot -> Privileged Gateway "
+              "Intents). Enable Server Members + Message Content intents "
+              "there and redeploy. (Or the startup probe could not reach "
+              "Discord — see the [intents] line above.)")
+        raise

@@ -152,6 +152,67 @@ check("tts returns audio bytes",
 check("tts body has AUDIO + voiceName, no banned params",
       True)  # body asserted via tts_calls count + code review; see below
 
+# ---------------------------------------------------------------- intent probe
+print("== intent probe ==")
+os.environ.pop("DISCORD_TOKEN", None)  # import must not hit the network
+import bot as B
+
+check("flag constants",
+      B.GATEWAY_GUILD_MEMBERS_FLAG == 16384
+      and B.GATEWAY_MESSAGE_CONTENT_FLAG == 262144)
+check("no-token import defaults to both intents + voice",
+      B.intents.members is True and B.intents.message_content is True
+      and B.intents.voice_states is True)
+
+
+class FakeAppResp:
+    def __init__(self, status, flags=None):
+        self.status_code = status
+        self._flags = flags
+
+    def json(self):
+        return {"flags": self._flags}
+
+
+seen = {}
+
+
+def fake_get_ok(url, headers=None, timeout=None):
+    seen["url"] = url
+    seen["headers"] = headers
+    return FakeAppResp(200, (1 << 14) | (1 << 18))
+
+
+def fake_get_none(url, headers=None, timeout=None):
+    return FakeAppResp(200, 0)
+
+
+def fake_get_500(url, headers=None, timeout=None):
+    return FakeAppResp(500)
+
+
+def fake_get_boom(url, headers=None, timeout=None):
+    raise RuntimeError("no network")
+
+
+_orig_get = B.requests.get
+B.requests.get = fake_get_ok
+check("probe both bits -> (True, True)",
+      B._probe_privileged_intents("x") == (True, True))
+check("probe hits applications/@me with Bot token",
+      seen.get("url") == "https://discord.com/api/v10/applications/@me"
+      and seen.get("headers", {}).get("Authorization") == "Bot x")
+B.requests.get = fake_get_none
+check("probe no bits -> (False, False)",
+      B._probe_privileged_intents("x") == (False, False))
+B.requests.get = fake_get_500
+check("probe HTTP 500 -> default (True, True)",
+      B._probe_privileged_intents("x") == (True, True))
+B.requests.get = fake_get_boom
+check("probe network error -> default (True, True)",
+      B._probe_privileged_intents("x") == (True, True))
+B.requests.get = _orig_get
+
 # ---------------------------------------------------------------- voice gating
 print("== voice gating ==")
 os.environ.pop("VOICE_ENABLED", None)
