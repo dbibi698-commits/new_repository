@@ -426,6 +426,26 @@ _ZERO_COUNTERS = {
     # Stuck-session re-init (_reconcile_dave_session): fresh key
     # packages sent to kick a handshake that never completes.
     "dave_reinit_calls": 0, "dave_reinit_ok": 0,
+    # SSRC repair (see _repair_ssrc / _heuristic_ssrc_repair): the
+    # gateway SPEAKING op is the ONLY thing that maps a speaker's
+    # SSRC to their user id, and a reconnect / missed op / CLIENT_
+    # DISCONNECT wipes it — every packet from that speaker then
+    # fails as unknown-SSRC (live 2026-12-04: 56 fails, user
+    # speaking, zero frames). Repairs from a speaking event (the
+    # event carries the exact SSRC) or from unknown-SSRC traffic
+    # (sole human in the channel) are counted here.
+    "ssrc_repaired": 0, "ssrc_repaired_heuristic": 0,
+    "ssrc_repair_failed": 0,
+    # A sink re-attach that could NOT get the reader listening again.
+    "sink_reattach_failed": 0,
+    # A HUMAN in the channel whose mapped packets fail to decrypt
+    # (NoDecryptorForUser): they are not in the DAVE group, so a
+    # ratchet refresh cannot help — only a rejoin can.
+    "no_decryptor_human": 0,
+    # Per-user frame counts + unknown SSRCs seen + per-voice-client
+    # truth (computed in status()): zero values here so the
+    # no-manager module status() carries the fields too.
+    "frames_by_user": {}, "dave_unknown_ssrcs": {}, "voice_clients": [],
 }
 
 # What "do the REAL work" means per agent: the concrete work product
@@ -711,6 +731,16 @@ class DaveAwareDecryptor:
         self._on_decrypt_fail = on_decrypt_fail
         self._lock = threading.Lock()
         self._last_error = ""
+        # Unknown SSRCs seen on the wire: {ssrc: (count, last_seen)}.
+        # The decryptor is the ONLY place that sees a speaker's SSRC
+        # before any mapping exists — when the gateway SPEAKING op
+        # that should have mapped it never arrived (or was wiped by a
+        # reconnect), every packet from that speaker lands here. The
+        # manager's heuristic repair reads this to map the SSRC to the
+        # sole human in the channel. Never grows unbounded: entries
+        # older than an hour are pruned on read.
+        self._unknown_ssrcs = {}
+        self._unknown_lock = threading.Lock()
 
     # -- session lookup (fresh every packet) ------------------------
     def _conn(self):
@@ -756,6 +786,27 @@ class DaveAwareDecryptor:
         with self._lock:
             return self._last_error
 
+    def unknown_ssrcs(self, limit=5, recent_seconds=None):
+        """Unknown SSRCs seen: {ssrc: count}, most traffic first.
+
+        recent_seconds narrows to SSRCs heard within that window
+        (the heuristic repair only trusts fresh traffic). Entries
+        older than an hour are pruned. Never raises.
+        """
+        try:
+            now = time.time()
+            with self._unknown_lock:
+                for _ssrc in [k for k, v in self._unknown_ssrcs.items()
+                             if now - v[1] > 3600]:
+                    del self._unknown_ssrcs[_ssrc]
+                items = [(k, v) for k, v in self._unknown_ssrcs.items()
+                         if recent_seconds is None
+                         or now - v[1] <= recent_seconds]
+            items.sort(key=lambda kv: -kv[1][0])
+            return {str(int(k)): int(v[0]) for k, v in items[:limit]}
+        except Exception:
+            return {}
+
     def update_secret_key(self, secret_key):
         """Rekey the classic transport layer (delegated, never raises)."""
         try:
@@ -774,6 +825,18 @@ class DaveAwareDecryptor:
         except Exception:
             user_id = None
         if user_id is None:
+            # Record the SSRC before dropping: this is the ONLY
+            # evidence of a speaker the gateway never mapped (a
+            # reconnect wiped the map, or the SPEAKING op was lost).
+            # The manager's heuristic repair uses it to map the SSRC
+            # to the sole human in the channel.
+            try:
+                with self._unknown_lock:
+                    _ent = self._unknown_ssrcs.get(packet.ssrc, (0, 0.0))
+                    self._unknown_ssrcs[packet.ssrc] = (
+                        _ent[0] + 1, time.time())
+            except Exception:
+                pass
             self._note("dave_unknown_ssrc")
             self._note("dave_decrypt_fail")
             self._note("dave_fail_unknown_ssrc")
@@ -822,10 +885,19 @@ class DaveAwareDecryptor:
             # CURRENT group, which rebuilds the map for rejoined /
             # rekeyed members. The flag is just a timestamp — the
             # refresh itself stays on the watchdog's async path, never
-            # on this hot reader thread.
+            # on this hot reader thread. The user id goes with it so
+            # the manager can tell a HUMAN with no decryptor (not in
+            # the DAVE group — a refresh cannot help them, only a
+            # rejoin can) from a stale bot decryptor.
             try:
                 if self._on_decrypt_fail is not None:
-                    self._on_decrypt_fail()
+                    try:
+                        self._on_decrypt_fail(user_id)
+                    except TypeError:
+                        # Legacy zero-arg callback (tests / older
+                        # installs): the flag still matters, the user
+                        # id is a bonus.
+                        self._on_decrypt_fail()
             except Exception:
                 pass
             raise _CryptoError("dave decrypt failed: %s" % exc) from exc
@@ -1068,6 +1140,11 @@ class VoiceChat:
         # by the decryptor's on_decrypt_fail callback; consumed by
         # the watchdog reconciler, which force-refreshes the ratchets.
         self._ratchet_refresh_needed = {}
+        # Guilds where a HUMAN in the channel has no DAVE decryptor
+        # (guild_id -> epoch). A ratchet refresh cannot fix them —
+        # they are not in the MLS group — so silent-speaking for
+        # that guild escalates straight to a full reconnect.
+        self._no_decryptor_human = {}
         # Frames kept across sink re-attaches (guild_id -> int): a
         # re-attach replaces the ListenSink, whose frame counter
         # starts at 0 — without this, /health shows frames 0 even
@@ -1133,19 +1210,143 @@ class VoiceChat:
         """A voice-state event arrived (someone joined/left voice)."""
         self._bump("voice_state_events_seen")
 
-    def note_speaking_event(self, guild_id, user_id):
+    def note_speaking_event(self, guild_id, user_id, ssrc=None):
         """A SPEAKING op arrived on the voice gateway (any state).
 
         Counted separately from note_speaking(): this proves the voice
         WEBSOCKET is delivering speaking events at all. If a user speaks
         and this counter never moves, the voice gateway path is dead —
         no sink re-attach can fix that, only a full reconnect.
+
+        The event ALSO carries the speaker's SSRC — the second,
+        independent mapping path (the ext's gateway hook is the
+        first). A reconnect wipes vc._ssrc_to_id, and a missed op
+        leaves it empty, so every repair chance counts: map it here.
         """
         try:
             self._bump("speaking_events_seen")
             self._speaking_last[guild_id] = time.time()
+            if ssrc is not None:
+                self._repair_ssrc(guild_id, user_id, ssrc,
+                                  source="speaking-event")
         except Exception:
             pass
+
+    # -- SSRC repair -----------------------------------------------
+    def _decryptor_for(self, guild_id):
+        """The DAVE-aware decryptor on a guild's reader (or None)."""
+        try:
+            vc = self._vcs.get(guild_id)
+            if vc is None:
+                return None
+            reader = getattr(vc, "_reader", None)
+            if reader is None:
+                return None
+            dec = getattr(reader, "decryptor", None)
+            if isinstance(dec, DaveAwareDecryptor):
+                return dec
+            return None
+        except Exception:
+            return None
+
+    def _repair_ssrc(self, guild_id, user_id, ssrc, source=""):
+        """Map (ssrc -> user_id) on the guild's voice client.
+
+        The voice gateway SPEAKING op is the only thing that maps a
+        speaker's SSRC — and it is a single point of failure: a
+        reconnect creates a brand-new client with an EMPTY map, a
+        CLIENT_DISCONNECT removes the entry, and a lost op never
+        adds it. Without the mapping, DaveAwareDecryptor drops
+        EVERY packet from that speaker as unknown-SSRC before the
+        sink ever sees it (live 2026-12-04: 56 drops, user speaking,
+        zero frames). _add_ssrc also tells the packet router which
+        user the SSRC belongs to, so the sink callback gets a real
+        user instead of None. Idempotent; never raises.
+        """
+        try:
+            ssrc = int(ssrc)
+            user_id = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        try:
+            vc = self._vcs.get(guild_id)
+            if vc is None:
+                return False
+            try:
+                if vc._ssrc_to_id.get(ssrc) == user_id:
+                    return True  # already mapped
+            except Exception:
+                pass
+            try:
+                vc._add_ssrc(user_id, ssrc)
+            except Exception as exc:
+                self._bump("ssrc_repair_failed")
+                print(f"[voice] ssrc repair failed in guild {guild_id}: "
+                      f"{exc}")
+                return False
+            self._bump("ssrc_repaired")
+            print(f"[voice] ssrc repaired: user {user_id} ssrc {ssrc} "
+                  f"in guild {guild_id} ({source})")
+            return True
+        except Exception as exc:
+            self._bump("ssrc_repair_failed")
+            print(f"[voice] ssrc repair error: {exc}")
+            return False
+
+    def _heuristic_ssrc_repair(self, guild_id, user_id):
+        """Map the speaker's SSRC from unknown-SSRC traffic.
+
+        Used when a speaking event arrived but the SSRC is missing
+        (no event carried it — e.g. the user was mid-utterance when
+        the bot reconnected, so no fresh SPEAKING op ever comes).
+        Sound ONLY when the channel holds exactly ONE human (the
+        speaker) and exactly ONE unknown SSRC has fresh traffic
+        (last 10s): with one human and one mystery SSRC, they must
+        be the same speaker. Anything ambiguous -> no repair, the
+        fail-loud path runs instead. Never raises.
+        """
+        try:
+            vc = self._vcs.get(guild_id)
+            if vc is None:
+                return False
+            try:
+                channel = getattr(vc, "channel", None)
+                members = list(getattr(channel, "members", []) or [])
+            except Exception:
+                return False
+            try:
+                self_id = getattr(getattr(self.bot, "user", None),
+                                  "id", None)
+            except Exception:
+                self_id = None
+            humans = [m for m in members
+                      if not getattr(m, "bot", False)
+                      and getattr(m, "id", None) != self_id]
+            if len(humans) != 1:
+                return False
+            try:
+                if int(getattr(humans[0], "id", 0) or 0) != int(user_id):
+                    return False
+            except (TypeError, ValueError):
+                return False
+            dec = self._decryptor_for(guild_id)
+            if dec is None:
+                return False
+            try:
+                unknown = dec.unknown_ssrcs(limit=5, recent_seconds=10)
+            except Exception:
+                return False
+            if len(unknown) != 1:
+                return False
+            ssrc = next(iter(unknown))
+            ok = self._repair_ssrc(guild_id, user_id, ssrc,
+                                   source="heuristic-unknown-ssrc")
+            if ok:
+                self._bump("ssrc_repaired_heuristic")
+            return ok
+        except Exception as exc:
+            print(f"[voice] heuristic ssrc repair error: {exc}")
+            return False
 
     # -- connection health snapshot ---------------------------------
     def _conn_snapshot(self, vc):
@@ -1386,6 +1587,61 @@ class VoiceChat:
         except Exception:
             return 0
 
+    def _vc_status(self, guild_id, vc):
+        """One voice client's truth for /health (never raises).
+
+        The old status() snapshotted ONE client — when the bot sits
+        in two servers' Generals, the deaf client was invisible.
+        """
+        try:
+            snap = self._conn_snapshot(vc)
+        except Exception:
+            snap = {}
+        out = {"guild_id": guild_id}
+        try:
+            guild = getattr(vc, "guild", None)
+            out["guild_name"] = getattr(guild, "name", None)
+        except Exception:
+            out["guild_name"] = None
+        try:
+            channel = getattr(vc, "channel", None)
+            out["channel"] = getattr(channel, "name", None)
+        except Exception:
+            out["channel"] = None
+        try:
+            out["listening"] = bool(vc.is_listening())
+        except Exception:
+            out["listening"] = False
+        try:
+            sink = self._sinks.get(guild_id)
+            out["frames"] = int(getattr(sink, "frames", 0) or 0)
+            out["last_frame_at"] = float(
+                getattr(sink, "last_frame_at", 0.0) or 0.0)
+            out["frames_by_user"] = {
+                str(int(k)): int(v)
+                for k, v in dict(
+                    getattr(sink, "frames_by_user", {}) or {}).items()}
+        except Exception:
+            out["frames"] = 0
+            out["last_frame_at"] = 0.0
+            out["frames_by_user"] = {}
+        out["dave_ssrc_to_id"] = snap.get("dave_ssrc_to_id", {})
+        out["dave_group_members"] = snap.get("dave_group_members", [])
+        out["dave_missing_decryptors"] = snap.get(
+            "dave_missing_decryptors", [])
+        out["dave_session_ready"] = snap.get("dave_session_ready")
+        out["dave_epoch"] = snap.get("dave_epoch")
+        out["voice_ws_latency"] = snap.get("voice_ws_latency")
+        out["socket_reader_alive"] = snap.get("socket_reader_alive")
+        out["reader_active"] = snap.get("reader_active")
+        try:
+            dec = self._decryptor_for(guild_id)
+            out["dave_unknown_ssrcs"] = (
+                dec.unknown_ssrcs(limit=5) if dec is not None else {})
+        except Exception:
+            out["dave_unknown_ssrcs"] = {}
+        return out
+
     # -- status ------------------------------------------------------
     def status(self):
         """For /health: is the bot in a voice channel, and which one?
@@ -1419,6 +1675,38 @@ class VoiceChat:
                 [s.last_frame_at for s in self._sinks.values()] + [0.0])
         except Exception:
             counters["last_frame_at"] = 0.0
+        # Per-user frame counts: whose audio actually reached a sink
+        # (the total above cannot say whether the 29 frames were bot
+        # tones or the user).
+        try:
+            _fbu = {}
+            for sink in list(self._sinks.values()):
+                for _uid, _n in dict(
+                        getattr(sink, "frames_by_user", {}) or {}).items():
+                    _fbu[str(int(_uid))] = (
+                        _fbu.get(str(int(_uid)), 0) + int(_n or 0))
+            counters["frames_by_user"] = _fbu
+        except Exception:
+            counters["frames_by_user"] = {}
+        # Unknown SSRCs (whose packets the decryptor dropped).
+        try:
+            _unk = {}
+            for _gid in list(self._vcs.keys()):
+                _dec = self._decryptor_for(_gid)
+                if _dec is not None:
+                    for _s, _c in _dec.unknown_ssrcs(limit=5).items():
+                        _unk[_s] = _unk.get(_s, 0) + int(_c)
+            counters["dave_unknown_ssrcs"] = _unk
+        except Exception:
+            counters["dave_unknown_ssrcs"] = {}
+        # Per-voice-client truth (one entry per guild — the old
+        # single-vc snapshot hid which guild's client was deaf).
+        try:
+            counters["voice_clients"] = [
+                self._vc_status(_gid, _vc)
+                for _gid, _vc in list(self._vcs.items())]
+        except Exception:
+            counters["voice_clients"] = []
         for vc in self._vcs.values():
             try:
                 if vc.is_connected() and vc.channel is not None:
@@ -1949,8 +2237,8 @@ class VoiceChat:
                 return True
             reader.decryptor = DaveAwareDecryptor(
                 vc, old, bump=lambda name: self._bump(name),
-                on_decrypt_fail=lambda vc=vc:
-                self._flag_ratchet_refresh(vc))
+                on_decrypt_fail=lambda user_id, vc=vc:
+                self._flag_ratchet_refresh(vc, user_id))
             self._install_dave_ws_observer(guild, vc)
             return True
         except Exception as exc:
@@ -2090,8 +2378,24 @@ class VoiceChat:
                 ok = bool(vc.is_listening())
             except Exception:
                 ok = False
+            if not ok:
+                # A re-attach that leaves the reader not-listening
+                # is worthless — and the old code reported success
+                # anyway (listening=False at 17:48 IST while the
+                # watchdog believed it had fixed hearing). One retry,
+                # then admit failure so the watchdog escalates to a
+                # full reconnect instead of looping re-attaches.
+                try:
+                    time.sleep(1)
+                    self._ensure_listening(guild, vc)
+                    ok = bool(vc.is_listening())
+                except Exception:
+                    ok = False
             if ok:
                 self._bump("sink_reattaches")
+            else:
+                self._bump("sink_reattach_failed")
+                self._set_error("sink re-attach failed (not listening)")
             print(f"[voice] force relisten in {guild.name}: "
                   f"listening={ok}")
             return ok
@@ -2188,15 +2492,23 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] error post failed: {exc}")
 
-    def note_speaking(self, guild_id, user_id):
+    def note_speaking(self, guild_id, user_id, ssrc=None):
         """A Discord speaking event arrived for a user (gateway).
 
         The speaking event comes over the voice gateway; audio frames
         come over UDP. If frames do NOT follow a speaking event, the
         receive path is broken — that is exactly "the bot hears
         nothing". A background check proves it within seconds.
+
+        Repair the SSRC mapping FIRST (the event carries the exact
+        SSRC): if the map is empty, the frames check 5s later would
+        fail even though the gateway path is fine — the packets were
+        dropped as unknown-SSRC before the sink.
         """
         try:
+            if ssrc is not None:
+                self._repair_ssrc(guild_id, user_id, ssrc,
+                                  source="speaking-start")
             key = (guild_id, user_id)
             frames_now = self._frames_for_user(guild_id, user_id)
             self._speaking_at[key] = (time.time(), frames_now)
@@ -2245,14 +2557,36 @@ class VoiceChat:
             guild = self.bot.get_guild(guild_id) if self.bot else None
             if guild is None:
                 return
+            # FIRST: try to repair the SSRC mapping from the
+            # unknown-SSRC traffic (the user may have been
+            # mid-utterance when the bot reconnected, so no fresh
+            # SPEAKING op ever re-mapped them). If it works, the
+            # next utterance flows — no re-attach, no alert spam.
+            try:
+                if self._heuristic_ssrc_repair(guild_id, user_id):
+                    print(f"[voice] silent-speaking: SSRC repaired "
+                          f"for user {user_id} — waiting for frames")
+                    return
+            except Exception as exc:
+                print(f"[voice] heuristic repair error: {exc}")
             # A sink re-attach fixes a dead reader. But if speaking
             # keeps arriving with zero frames, the CONNECTION is the
             # problem (zombie session / dead socket) — a second
             # silent-speaking within 10 min escalates to a FULL
-            # reconnect instead of another useless re-attach.
-            if len(self._silent_speaking_log[guild_id]) >= 2:
+            # reconnect instead of another useless re-attach. Same
+            # escalation on the FIRST occurrence when a human in the
+            # channel has no DAVE decryptor: they are not in the MLS
+            # group, so no re-attach or ratchet refresh can ever
+            # hear them — only a rejoin (fresh welcome with the
+            # current group) can.
+            _no_dec = self._no_decryptor_human.get(guild_id, 0)
+            _no_dec_recent = bool(_no_dec and now - _no_dec < 300)
+            if len(self._silent_speaking_log[guild_id]) >= 2 \
+                    or _no_dec_recent:
                 await self._full_reconnect(
-                    guild, "speaking but zero frames (repeated)")
+                    guild, "speaking but zero frames (repeated)"
+                    if len(self._silent_speaking_log[guild_id]) >= 2
+                    else "human speaker has no DAVE decryptor")
             elif alert_due:
                 self.force_relisten(guild)
                 await self._post_voice_error(
@@ -2445,18 +2779,44 @@ class VoiceChat:
                 missing.append(uid)
         return missing
 
-    def _flag_ratchet_refresh(self, vc):
+    def _flag_ratchet_refresh(self, vc, user_id=None):
         """Mark a guild for a FORCED ratchet refresh (reader-thread safe).
 
         Called by the DAVE decryptor when a real packet fails to
         decrypt. Only records a timestamp — the refresh itself runs
         on the watchdog reconciler's async path. Never raises.
+
+        When the failing sender is a HUMAN currently in the channel,
+        a second flag is set: they are not in the DAVE group (a
+        ratchet refresh rebuilds decryptors only for group members),
+        so the watchdog escalates to a full reconnect instead — a
+        rejoin gets a fresh welcome carrying the CURRENT group.
         """
         try:
             guild = getattr(vc, "guild", None)
             if guild is None:
                 return
             self._ratchet_refresh_needed[guild.id] = time.time()
+            if user_id is None:
+                return
+            try:
+                member = guild.get_member(int(user_id))
+            except Exception:
+                member = None
+            if member is None or getattr(member, "bot", False):
+                return
+            try:
+                self_id = getattr(getattr(self.bot, "user", None),
+                                  "id", None)
+                if int(user_id) == self_id:
+                    return
+            except Exception:
+                pass
+            self._no_decryptor_human[guild.id] = time.time()
+            self._bump("no_decryptor_human")
+            print(f"[voice] human {user_id} in {guild.name} has no "
+                  f"DAVE decryptor (not in group) — rejoin will be "
+                  f"needed, not just a ratchet refresh")
         except Exception:
             pass
 

@@ -1972,6 +1972,231 @@ _missing_ka = [k for k in VC._ZERO_COUNTERS if k not in _KA._status]
 check("keepalive _status contains every voice counter",
       _missing_ka == [])
 
+# ---------------------------------------------------------------- SSRC repair (round 2, 2026-12-04)
+print("== ssrc repair ==")
+# Root cause found 2026-12-04: the bot SEES the user speaking
+# (speaking events fire) but receives ZERO audio frames. The
+# gateway SPEAKING op is the ONLY thing that maps a speaker's SSRC
+# to their user id — a reconnect wipes vc._ssrc_to_id, a missed op
+# never adds it — and DaveAwareDecryptor drops EVERY packet from
+# an unmapped SSRC before the sink ever sees it (live: 56
+# unknown-SSRC fails, frames 0). The fix repairs the map from the
+# speaking event itself (it carries the exact SSRC) and, when no
+# event carried it, from the unknown-SSRC traffic (sole human in
+# the channel + one mystery SSRC = the same speaker).
+
+
+class _FakeMember2:
+    def __init__(self, uid, bot=False):
+        self.id = uid
+        self.bot = bot
+        self.display_name = f"user{uid}"
+
+
+class _FakeChannel2:
+    def __init__(self, members):
+        self.name = "General"
+        self.members = list(members)
+
+
+class _FakeGuild2:
+    def __init__(self, members, gid=111):
+        self.id = gid
+        self.name = "Test"
+        self._members = {m.id: m for m in members}
+
+    def get_member(self, uid):
+        return self._members.get(uid)
+
+
+class _FakeReaderNS:
+    def __init__(self, decryptor=None):
+        self.decryptor = decryptor
+
+
+class _FakeVCRepair:
+    """Voice client fake with a real _add_ssrc + a decryptor."""
+    def __init__(self, members, decryptor=None):
+        self._ssrc_to_id = {}
+        self._id_to_ssrc = {}
+        self.channel = _FakeChannel2(members)
+        self.guild = _FakeGuild2(members)
+        self._listening = False
+        self._reader = _FakeReaderNS(decryptor)
+
+    def _add_ssrc(self, user_id, ssrc):
+        self._ssrc_to_id[ssrc] = user_id
+        self._id_to_ssrc[user_id] = ssrc
+
+    def is_connected(self):
+        return True
+
+    def is_listening(self):
+        return self._listening
+
+    def stop_listening(self):
+        self._listening = False
+
+    def listen(self, sink):
+        self._listening = True
+
+
+# Decryptor records unknown SSRCs (the only evidence of a speaker
+# the gateway never mapped).
+_u_counts, _u_bump = _dave_counts()
+_u_dec = VC.DaveAwareDecryptor(
+    _FakeDaveVC({}, _FakeDaveConn(dave=1, session=_FakeDaveSession())),
+    _FakeClassicDecryptor(), bump=_u_bump)
+for _ in range(3):
+    try:
+        _u_dec.decrypt_rtp(_FakeRTPPacket(5555))
+    except Exception:
+        pass
+try:
+    _u_dec.decrypt_rtp(_FakeRTPPacket(6666))
+except Exception:
+    pass
+check("decryptor records unknown SSRCs with counts",
+      _u_dec.unknown_ssrcs() == {"5555": 3, "6666": 1}
+      and _u_counts.get("dave_unknown_ssrc") == 4)
+check("decryptor unknown_ssrcs respects the recency window",
+      _u_dec.unknown_ssrcs(recent_seconds=0) == {})
+
+# Speaking event with an SSRC repairs the map (exact, no guessing).
+_rep_mgr = VC.VoiceChat(_fbot)
+_rep_vc = _FakeVCRepair([_FakeMember2(999), _FakeMember2(1, bot=True)])
+_rep_mgr._vcs[111] = _rep_vc
+_rep_mgr.note_speaking(111, 999, ssrc=4321)
+check("note_speaking with ssrc maps the speaker (exact repair)",
+      _rep_vc._ssrc_to_id.get(4321) == 999
+      and _rep_mgr._counters["ssrc_repaired"] == 1)
+_rep_mgr.note_speaking_event(111, 888, ssrc=7777)
+check("note_speaking_event with ssrc also repairs the map",
+      _rep_vc._ssrc_to_id.get(7777) == 888
+      and _rep_mgr._counters["ssrc_repaired"] == 2)
+_rep_mgr.note_speaking(111, 999, ssrc=4321)
+check("repair is idempotent (already-mapped SSRC is not re-counted)",
+      _rep_mgr._counters["ssrc_repaired"] == 2)
+
+# Heuristic repair: one human + one unknown SSRC -> map it.
+_h_counts, _h_bump = _dave_counts()
+_h_dec = VC.DaveAwareDecryptor(
+    _FakeDaveVC({}, _FakeDaveConn(dave=1, session=_FakeDaveSession())),
+    _FakeClassicDecryptor(), bump=_h_bump)
+try:
+    _h_dec.decrypt_rtp(_FakeRTPPacket(4242))
+except Exception:
+    pass
+_h_mgr = VC.VoiceChat(_fbot)
+_h_vc = _FakeVCRepair([_FakeMember2(999), _FakeMember2(1, bot=True)],
+                     decryptor=_h_dec)
+_h_mgr._vcs[111] = _h_vc
+check("heuristic repair maps the sole human to the mystery SSRC",
+      _h_mgr._heuristic_ssrc_repair(111, 999) is True
+      and _h_vc._ssrc_to_id.get(4242) == 999
+      and _h_mgr._counters["ssrc_repaired_heuristic"] == 1)
+# Two humans in the channel -> ambiguous, no repair (never guess).
+_h_mgr2 = VC.VoiceChat(_fbot)
+_h_vc2 = _FakeVCRepair([_FakeMember2(999), _FakeMember2(998),
+                        _FakeMember2(1, bot=True)], decryptor=_h_dec)
+_h_mgr2._vcs[111] = _h_vc2
+check("heuristic repair refuses with two humans (ambiguous)",
+      _h_mgr2._heuristic_ssrc_repair(111, 999) is False
+      and 4242 not in _h_vc2._ssrc_to_id)
+# No unknown SSRC traffic -> nothing to repair from.
+_h_mgr3 = VC.VoiceChat(_fbot)
+_h_dec3 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({}, _FakeDaveConn(dave=1, session=_FakeDaveSession())),
+    _FakeClassicDecryptor(), bump=_dave_counts()[1])
+_h_vc3 = _FakeVCRepair([_FakeMember2(999), _FakeMember2(1, bot=True)],
+                      decryptor=_h_dec3)
+_h_mgr3._vcs[111] = _h_vc3
+check("heuristic repair refuses with no unknown-SSRC traffic",
+      _h_mgr3._heuristic_ssrc_repair(111, 999) is False)
+
+# Decrypt failure for a HUMAN flags no-decryptor-human (rejoin, not
+# just a ratchet refresh, can fix them); a bot failure does not.
+_fl_mgr = VC.VoiceChat(_fbot)
+_fl_vc = _FakeVCRepair([_FakeMember2(999), _FakeMember2(1, bot=True)])
+_fl_mgr._vcs[111] = _fl_vc
+_fl_mgr._flag_ratchet_refresh(_fl_vc, 999)
+check("decrypt failure for a human flags no-decryptor-human",
+      111 in _fl_mgr._no_decryptor_human
+      and _fl_mgr._counters["no_decryptor_human"] == 1)
+_fl_mgr2 = VC.VoiceChat(_fbot)
+_fl_vc2 = _FakeVCRepair([_FakeMember2(999), _FakeMember2(1, bot=True)])
+_fl_mgr2._vcs[111] = _fl_vc2
+_fl_mgr2._flag_ratchet_refresh(_fl_vc2, 1)
+check("decrypt failure for a bot does NOT flag no-decryptor-human",
+      111 not in _fl_mgr2._no_decryptor_human
+      and _fl_mgr2._counters["no_decryptor_human"] == 0)
+
+# Silent-speaking with the no-decryptor-human flag escalates to a
+# FULL reconnect on the FIRST occurrence (a re-attach cannot help
+# someone who is not in the DAVE group at all).
+_esc2_mgr = VC.VoiceChat(_fbot)
+_esc2_mgr._vcs[111] = _fvc
+_esc2_mgr._no_decryptor_human[111] = _time.time()
+_reconnect_calls = []
+
+
+async def _fake_reconnect2(guild, reason):
+    _reconnect_calls.append(reason)
+    return True
+
+
+_esc2_mgr._full_reconnect = _fake_reconnect2
+_asyncio.sleep = _instant_sleep
+_esc2_mgr.note_speaking(111, 999)
+_asyncio.run(_esc2_mgr._check_speaking_frames(111, 999, 0))
+_asyncio.sleep = _orig_sleep
+check("silent-speaking + no-decryptor-human escalates to reconnect",
+      len(_reconnect_calls) == 1
+      and "no DAVE decryptor" in _reconnect_calls[0])
+
+# force_relisten that cannot get the reader listening admits failure
+# (the old code reported success while listening stayed False).
+_dead_vc = _FakeVCRepair([_FakeMember2(999)])
+_dead_vc.listen = lambda sink: None  # never becomes listening
+_dead_mgr = VC.VoiceChat(_fbot)
+_dead_mgr._vcs[111] = _dead_vc
+check("force_relisten admits failure when the reader stays deaf",
+      _dead_mgr.force_relisten(_guild) is False
+      and _dead_mgr._counters["sink_reattach_failed"] == 1)
+
+# status() carries per-vc truth + per-user frames + unknown SSRCs.
+_st_mgr = VC.VoiceChat(_fbot)
+_st_vc = _FakeVC2(_ch, conn=_FakeConn(dave=1),
+                  reader=_FakeReader3(
+                      decryptor=VC.DaveAwareDecryptor(
+                          _FakeDaveVC({}, None),
+                          _FakeClassicDecryptor())))
+_st_mgr._vcs[111] = _st_vc
+_st2 = _st_mgr.status()
+check("status carries voice_clients + frames_by_user + unknown SSRCs",
+      isinstance(_st2.get("voice_clients"), list)
+      and len(_st2["voice_clients"]) == 1
+      and _st2["voice_clients"][0].get("dave_ssrc_to_id") == {}
+      and "frames_by_user" in _st2
+      and "dave_unknown_ssrcs" in _st2
+      and "ssrc_repaired" in _st2
+      and "no_decryptor_human" in _st2)
+check("module status() (no manager) carries the new fields too",
+      all(k in VC.status() for k in ("voice_clients", "frames_by_user",
+                                      "dave_unknown_ssrcs",
+                                      "ssrc_repaired",
+                                      "no_decryptor_human")))
+_KA.set_status(ssrc_repaired=2, ssrc_repaired_heuristic=1,
+               no_decryptor_human=1, sink_reattach_failed=1,
+               frames_by_user={"999": 5}, dave_unknown_ssrcs={"4242": 3},
+               voice_clients=[])
+check("keepalive _status accepts the new ssrc/voice-client fields",
+      _KA._status["ssrc_repaired"] == 2
+      and _KA._status["ssrc_repaired_heuristic"] == 1
+      and _KA._status["no_decryptor_human"] == 1
+      and _KA._status["frames_by_user"] == {"999": 5}
+      and _KA._status["voice_clients"] == [])
+
 # ---------------------------------------------------------------- agent keys count
 print("== agent keys count ==")
 for _k in list(G.AGENT_KEY_ENV.values()):

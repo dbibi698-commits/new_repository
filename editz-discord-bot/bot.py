@@ -478,7 +478,11 @@ async def on_voice_member_speaking_state(member, ssrc, state):
             # the voice gateway delivers SPEAKING ops at all. If a user
             # speaks and this counter never moves, the voice gateway
             # path is dead — only a full reconnect can fix it.
-            manager.note_speaking_event(member.guild.id, member.id)
+            # The SSRC rides along: the event is the second mapping
+            # path for (ssrc -> user) — a reconnect wipes the map,
+            # and without it every packet from the speaker is
+            # dropped as unknown-SSRC before the sink ever sees it.
+            manager.note_speaking_event(member.guild.id, member.id, ssrc)
         # state is a SpeakingState bitmask: voice=1 (mic), soundshare=2.
         val = getattr(state, "value", state)
         try:
@@ -487,7 +491,7 @@ async def on_voice_member_speaking_state(member, ssrc, state):
             val = 0
         if val & 1:
             if manager is not None:
-                manager.note_speaking(member.guild.id, member.id)
+                manager.note_speaking(member.guild.id, member.id, ssrc)
     except Exception as exc:
         print(f"[voice] speaking-state error: {exc}")
 

@@ -171,7 +171,9 @@ def create_agent_bot(agent, probe=None):
             guild_id = member.guild.id if member.guild is not None else 0
             note_event = getattr(manager, "note_speaking_event", None)
             if callable(note_event):
-                note_event(guild_id, member.id)
+                # The SSRC rides along (see bot.py): the speaking
+                # event is the second (ssrc -> user) mapping path.
+                note_event(guild_id, member.id, ssrc)
             val = getattr(state, "value", state)
             try:
                 val = int(val)
@@ -180,7 +182,7 @@ def create_agent_bot(agent, probe=None):
             if val & 1:
                 note_speaking = getattr(manager, "note_speaking", None)
                 if callable(note_speaking):
-                    note_speaking(guild_id, member.id)
+                    note_speaking(guild_id, member.id, ssrc)
         except Exception as exc:
             print(f"[agents] {agent.name} speaking-state error: {exc}")
 

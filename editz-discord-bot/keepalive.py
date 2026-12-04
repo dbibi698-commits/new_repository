@@ -85,6 +85,13 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "dave_ws_last_error": "",
            # Stuck-session re-init (voice_chat _reconcile_dave_session).
            "dave_reinit_calls": 0, "dave_reinit_ok": 0,
+           # SSRC repair (voice_chat _repair_ssrc / _heuristic_ssrc_repair).
+           "ssrc_repaired": 0, "ssrc_repaired_heuristic": 0,
+           "ssrc_repair_failed": 0, "sink_reattach_failed": 0,
+           "no_decryptor_human": 0,
+           # Per-user frames + unknown SSRCs + per-voice-client truth.
+           "frames_by_user": {}, "dave_unknown_ssrcs": {},
+           "voice_clients": [],
            # Per-agent bots (voice_hub aggregate_agent_status): one
            # entry per agent key with token/voice/counter truth.
            "agents": {},
