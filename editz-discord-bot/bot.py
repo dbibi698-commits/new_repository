@@ -362,6 +362,23 @@ async def on_voice_state_update(member, before, after):
         if manager is not None:
             # Live counter: every join event is observable in /health.
             manager.note_voice_event()
+        # DAVE ratchet refresh: a member who joins after the bots'
+        # last prepare has no decryptor on the bots (their packets
+        # fail with NoDecryptorForUser). Refresh every manager's
+        # ratchets a few seconds after the join, once the gateway
+        # has announced the new member. The watchdog reconciler
+        # also does this every 30s; this just makes it fast.
+        try:
+            _join_guild_id = member.guild.id
+
+            async def _delayed_ratchet_refresh():
+                await asyncio.sleep(5)
+                voice_chat.refresh_ratchets_for_guild(
+                    _join_guild_id, reason="member-join")
+
+            asyncio.create_task(_delayed_ratchet_refresh())
+        except Exception:
+            pass
         await greet_member(member.guild, member, kind="voice")
         # Spoken greeting — only if the member joined the channel the bot
         # is sitting in, and at most once per user per 10 minutes (no

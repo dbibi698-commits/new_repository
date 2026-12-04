@@ -1475,7 +1475,8 @@ class _FakeDaveSession:
     """Stands in for davey.DaveSession (live MLS session)."""
     def __init__(self, ready=True, result=b"OPUS-FRAME", fail=False,
                  passthrough=False, epoch=None, status="ready",
-                 execute_result=True, prepare_fail=False):
+                 execute_result=True, prepare_fail=False,
+                 group_ids=None, no_decryptor_for=()):
         self.ready = ready
         self._result = result
         self._fail = fail
@@ -1487,6 +1488,19 @@ class _FakeDaveSession:
         self.execute_calls = []
         self.execute_result = execute_result
         self.prepare_fail = prepare_fail
+        # MLS group truth for the ratchet-refresh tests: user ids in
+        # the group, and the subset with NO decryptor (decrypt of
+        # their packets fails with NoDecryptorForUser).
+        self._group_ids = list(group_ids) if group_ids is not None else []
+        self._no_decryptor = set(no_decryptor_for)
+
+    def get_user_ids(self):
+        return list(self._group_ids)
+
+    def get_decryption_stats(self, user_id, media_type=None):
+        if user_id in self._no_decryptor:
+            raise ValueError("Failed to decrypt: NoDecryptorForUser")
+        return object()
 
     def decrypt(self, user_id, media_type, packet):
         self.decrypt_calls.append((user_id, media_type, packet))
@@ -2349,6 +2363,104 @@ check("keepalive _status accepts the five new dave fields",
       and _KA._status["dave_epoch"] == 3
       and _KA._status["dave_pending_transitions"] == [5]
       and _KA._status["dave_last_error"] == "boom")
+
+# --- DAVE ratchet refresh: stale decryptor map (live 2026-12-04:
+# session ready, epoch 1, status active — yet dave_decrypt_ok 0 /
+# fail 30, audio_frames_received 0. Members who joined after the
+# last prepare are in the group but have NO decryptor, so every one
+# of their packets fails with NoDecryptorForUser. prepare(0)
+# re-runs update_ratchets() from the current group and fixes it.
+class _FakeVoiceChannel(_FakeChannel):
+    def __init__(self, members):
+        super().__init__(cid=777, name="General")
+        self.members = list(members)
+
+
+def _rf_mgr_for(session):
+    mgr = VC.VoiceChat(_fbot)
+    vc = _FakeVC2(_FakeVoiceChannel([_FakeMember(999), _FakeMember(555)]),
+                  conn=_FakeDaveConn(dave=1, session=session))
+    vc.guild = _guild
+    mgr._vcs[111] = vc
+    return mgr
+
+
+# Group member (555) without a decryptor -> prepare(0) + counter.
+_sess_rf = _FakeDaveSession(ready=True, epoch=1,
+                            group_ids=[1111, 999, 555],
+                            no_decryptor_for={555})
+_rf_mgr = _rf_mgr_for(_sess_rf)
+check("ratchet refresh prepares (0) for a group member without decryptor",
+      _rf_mgr._refresh_dave_ratchets(_guild, reason="test") is True
+      and _sess_rf.prepare_calls == [(0, 1)]
+      and _rf_mgr._counters["dave_ratchet_refreshes"] == 1)
+check("ratchet refresh rate-limited to once per 10s",
+      _rf_mgr._refresh_dave_ratchets(_guild, reason="test") is False
+      and _sess_rf.prepare_calls == [(0, 1)])
+
+# Every member has a decryptor -> no refresh.
+_sess_ok = _FakeDaveSession(ready=True, epoch=1,
+                            group_ids=[1111, 999, 555])
+_ok_mgr = _rf_mgr_for(_sess_ok)
+check("ratchet refresh skips when every member has a decryptor",
+      _ok_mgr._refresh_dave_ratchets(_guild) is False
+      and _sess_ok.prepare_calls == [])
+
+# Member not in the group yet -> the gateway has not announced them;
+# a refresh cannot help, so no call.
+_sess_st = _FakeDaveSession(ready=True, epoch=1,
+                            group_ids=[1111, 999],
+                            no_decryptor_for={555})
+_st_mgr = _rf_mgr_for(_sess_st)
+check("ratchet refresh skips a member not in the group yet",
+      _st_mgr._refresh_dave_ratchets(_guild) is False
+      and _sess_st.prepare_calls == [])
+
+# Not ready / no session -> no call, never raises.
+_sess_nr = _FakeDaveSession(ready=False, epoch=1,
+                            group_ids=[1111, 999, 555],
+                            no_decryptor_for={555})
+_nr_mgr = _rf_mgr_for(_sess_nr)
+_nr_mgr._refresh_dave_ratchets(_guild)
+check("ratchet refresh skips a not-ready session",
+      _sess_nr.prepare_calls == [])
+_no_mgr = _rf_mgr_for(None)
+check("ratchet refresh with no session returns False, never raises",
+      _no_mgr._refresh_dave_ratchets(_guild) is False)
+
+# Reconciler ready-branch refreshes stale decryptors (the live case:
+# ready session, epoch 1, one member without a decryptor).
+_rec_rf = _rf_mgr_for(_FakeDaveSession(
+    ready=True, epoch=1, group_ids=[1111, 999, 555],
+    no_decryptor_for={555}))
+_sess_rr = _rec_rf._vcs[111]._connection.dave_session
+_rec_rf._reconcile_dave_session(_guild)
+check("reconciler refreshes ratchets for a ready session with a stale decryptor",
+      _sess_rr.prepare_calls == [(0, 1)])
+
+# Snapshot carries dave_group_members; disconnected status too.
+_sess_g = _FakeDaveSession(ready=True, epoch=3, group_ids=[1111, 999])
+_vc_g = _FakeVC2(_ch, conn=_FakeDaveConn(dave=1, session=_sess_g,
+                                        pending={}))
+_snap_g = _snap_mgr._conn_snapshot(_vc_g)
+check("snapshot carries dave_group_members",
+      _snap_g["dave_group_members"] == [1111, 999]
+      and _snap2["dave_group_members"] == []
+      and _st_disc["dave_group_members"] == []
+      and "dave_group_members" in VC.status()
+      and "dave_group_members" in _KA._status)
+
+# refresh_ratchets_for_guild hits every registered manager in the guild.
+VC.register_manager("test-rf", _rf_mgr)
+_rf_mgr._last_ratchet_refresh.clear()
+_sess_rf.prepare_calls.clear()
+VC.refresh_ratchets_for_guild(111, reason="test")
+check("refresh_ratchets_for_guild refreshes all managers in the guild",
+      _sess_rf.prepare_calls == [(0, 1)])
+VC._AGENT_MANAGERS.pop("test-rf", None)
+VC.refresh_ratchets_for_guild(999999, reason="test")
+check("refresh_ratchets_for_guild with an unknown guild never raises",
+      True)
 
 # Agent-bound manager: only its own ack clip is warmed.
 _mgr_ab = VC.VoiceChat(None, agent_key="voice")

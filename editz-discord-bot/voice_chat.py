@@ -312,6 +312,10 @@ _ZERO_COUNTERS = {
     "dave_decrypt_ok": 0, "dave_decrypt_fail": 0,
     "dave_unknown_ssrc": 0, "dave_classic_ok": 0,
     "dave_rtcp_fail": 0,
+    # DAVE ratchet refreshes (see _refresh_dave_ratchets): how many
+    # times the decryptor map was re-derived from the current group
+    # because a member had no decryptor.
+    "dave_ratchet_refreshes": 0,
 }
 
 # What "do the REAL work" means per agent: the concrete work product
@@ -858,6 +862,7 @@ class VoiceChat:
         self._udp_keepalive_counter = {}  # guild_id -> int
         self._udp_keepalive_task = None
         self._last_dave_reconcile = {}  # guild_id -> epoch of last attempt
+        self._last_ratchet_refresh = {}  # guild_id -> epoch of last refresh
 
     # -- counters ----------------------------------------------------
     def _bump(self, name, amount=1):
@@ -924,7 +929,7 @@ class VoiceChat:
                 "reader_active": None, "dave_decryptor": None,
                 "dave_session_ready": None, "dave_session_status": None,
                 "dave_epoch": None, "dave_pending_transitions": [],
-                "dave_last_error": ""}
+                "dave_group_members": [], "dave_last_error": ""}
         try:
             conn = getattr(vc, "_connection", None)
             if conn is not None:
@@ -973,6 +978,18 @@ class VoiceChat:
                             epoch = getattr(session, "epoch", None)
                             snap["dave_epoch"] = (
                                 int(epoch) if epoch is not None else None)
+                        except Exception:
+                            pass
+                        # Group members (user ids) the session knows
+                        # about. Compare with the voice channel's
+                        # member list: a speaker in the channel but
+                        # NOT in this list has no decryptor either
+                        # (the gateway has not announced them yet).
+                        try:
+                            members = session.get_user_ids()
+                            if members:
+                                snap["dave_group_members"] = [
+                                    int(u) for u in members]
                         except Exception:
                             pass
                 except Exception:
@@ -1148,7 +1165,7 @@ class VoiceChat:
                     "reader_active": None, "dave_decryptor": None,
                     "dave_session_ready": None, "dave_session_status": None,
                     "dave_epoch": None, "dave_pending_transitions": [],
-                    "dave_last_error": ""})
+                    "dave_group_members": [], "dave_last_error": ""})
         return out
 
     def _push_status(self):
@@ -1765,6 +1782,108 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] dave reconcile error: {exc}")
 
+    def _refresh_dave_ratchets(self, guild, reason=""):
+        """Re-derive DAVE decryptors from the session's CURRENT group.
+
+        The decryptor map is built by update_ratchets() inside
+        prepare_transition(). If members joined after the last
+        prepare — e.g. two bots racing into the channel at startup,
+        when the group forms with one bot and the second is added
+        without a new prepare — the group includes them but NO
+        decryptor exists for them, and every one of their packets
+        fails with NoDecryptorForUser even though the session is
+        ready and the epoch is current (live: 30 fails, 0 ok,
+        epoch 1, status active). prepare_transition(0, version)
+        re-runs update_ratchets() from the current group and applies
+        immediately (transition_id 0 = apply now), rebuilding the
+        decryptor map without touching the handshake. Only runs when
+        a channel member who IS in the group has no decryptor
+        (checked via get_decryption_stats); when the member is not
+        in the group at all the gateway has not announced them yet
+        and a refresh cannot help — the next real transition will.
+        Rate-limited to one attempt per guild per 10s. Returns True
+        when a refresh was attempted. Never raises.
+        """
+        try:
+            now = time.time()
+            vc = self._vcs.get(guild.id)
+            if vc is None:
+                return False
+            conn = getattr(vc, "_connection", None)
+            if conn is None:
+                return False
+            session = getattr(conn, "dave_session", None)
+            if session is None:
+                return False
+            try:
+                version = int(
+                    getattr(conn, "dave_protocol_version", 0) or 0)
+            except Exception:
+                return False
+            if version <= 0:
+                return False
+            try:
+                if not getattr(session, "ready", False):
+                    return False
+            except Exception:
+                return False
+            try:
+                group_ids = set(int(u) for u in (
+                    session.get_user_ids() or []))
+            except Exception:
+                return False
+            if not group_ids:
+                return False
+            # Who is in this voice channel right now (excluding the
+            # bot itself)? A member in the group but WITHOUT a
+            # decryptor is the stale-ratchet case this fixes.
+            try:
+                channel = getattr(vc, "channel", None)
+                members = list(getattr(channel, "members", []) or [])
+            except Exception:
+                members = []
+            self_id = None
+            try:
+                self_id = getattr(getattr(self.bot, "user", None),
+                                  "id", None)
+            except Exception:
+                pass
+            missing = []
+            for member in members:
+                try:
+                    uid = int(getattr(member, "id", 0) or 0)
+                except Exception:
+                    continue
+                if not uid or uid == self_id or uid not in group_ids:
+                    continue
+                try:
+                    session.get_decryption_stats(uid)
+                except Exception:
+                    # Any failure for a group member means no usable
+                    # decryptor for them (the documented failure is
+                    # NoDecryptorForUser).
+                    missing.append(uid)
+            if not missing:
+                return False
+            last = self._last_ratchet_refresh.get(guild.id, 0)
+            if now - last < 10:
+                return False
+            self._last_ratchet_refresh[guild.id] = now
+            try:
+                session.prepare_transition(0, version)
+            except Exception as exc:
+                print(f"[voice] dave ratchet refresh failed in "
+                      f"{guild.name}: {exc}")
+                return False
+            self._bump("dave_ratchet_refreshes")
+            print(f"[voice] dave ratchet refresh in {guild.name} "
+                  f"({reason}): prepare_transition(0, v{version}) "
+                  f"for {len(missing)} member(s) without a decryptor")
+            return True
+        except Exception as exc:
+            print(f"[voice] dave ratchet refresh error: {exc}")
+            return False
+
     def _reconcile_dave_session(self, guild):
         """Retry a stuck DAVE handshake (watchdog safety net).
 
@@ -1794,9 +1913,15 @@ class VoiceChat:
             if version <= 0:
                 return
             try:
-                if getattr(session, "ready", False):
-                    return
+                ready = bool(getattr(session, "ready", False))
             except Exception:
+                return
+            if ready:
+                # Session ready but decryptors may be stale (see
+                # _refresh_dave_ratchets): members who joined after
+                # the last prepare have no decryptor, so every one
+                # of their packets fails with NoDecryptorForUser.
+                self._refresh_dave_ratchets(guild, reason="reconcile")
                 return
             try:
                 pending = getattr(conn, "dave_pending_transitions", None)
@@ -2428,6 +2553,32 @@ def status():
                     "voice_mode": None, "reader_active": None,
                     "dave_session_ready": None, "dave_session_status": None,
                     "dave_epoch": None, "dave_pending_transitions": [],
-                    "dave_last_error": ""})
+                    "dave_group_members": [], "dave_last_error": ""})
         return out
     return _manager.status()
+
+
+def refresh_ratchets_for_guild(guild_id, reason=""):
+    """Refresh DAVE ratchets on EVERY manager in this guild.
+
+    Called a few seconds after a member joins a voice channel, so a
+    newly-joined speaker has a decryptor on every bot before they
+    talk (the watchdog reconciler also does this every 30s; this
+    just makes it fast). Each manager finds the guild through its
+    own voice client. Never raises.
+    """
+    try:
+        for manager in list(all_managers().values()):
+            try:
+                vc = manager._vcs.get(guild_id) if hasattr(
+                    manager, "_vcs") else None
+                if vc is None:
+                    continue
+                guild = getattr(vc, "guild", None)
+                if guild is None:
+                    continue
+                manager._refresh_dave_ratchets(guild, reason=reason)
+            except Exception:
+                continue
+    except Exception:
+        pass
