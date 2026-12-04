@@ -1,0 +1,18 @@
+# Render — free web service. The bot runs here 24/7 (see README for the
+# free-tier sleep rule + how to keep it awake with UptimeRobot).
+services:
+  - type: web
+    name: editz-agents-discord
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CHANNEL_ID
+        sync: false
+      - key: VOICE_ENABLED
+        value: "0"

@@ -1,0 +1,309 @@
+# -*- coding: utf-8 -*-
+"""
+Editz Agents — Discord bot (ONE bot, 6 personas).
+
+Setup for the user is ONE bot app + ONE token. Each agent answers through
+its OWN webhook, so in the channel every agent has its own name + avatar.
+
+FIRST-CLASS FEATURE — JOIN GREETING:
+  1. A member JOINS the server  -> all 6 agents greet them by name in the
+     agents text channel (each in its own voice, staggered like a team).
+  2. A member JOINS a voice channel -> the agents greet them in the text
+     channel again ("welcome back"), and — if VOICE_ENABLED=1 and ffmpeg
+     is on the host — the bot also joins the voice channel and SPEAKS a
+     greeting, then leaves.
+  3. `!greet` replays the greeting any time (for testing).
+
+CALLING: type the agent's FULL name, e.g.
+  "Research Agent, fitness niche-e 5-ta reel idea dao"
+Only THAT agent replies, in its own style. Replying to an agent's message
+also routes to that same agent. `!reel <topic>` runs the full One-Reel Flow
+(research -> script -> voice -> visual -> editor -> dm).
+
+Env vars (see .env.example):
+  DISCORD_TOKEN   (required)  bot token from discord.com/developers
+  GEMINI_API_KEY  (required)  user's own free Gemini key (AI Studio)
+  CHANNEL_ID      (optional)  text channel id for the agents (else auto)
+  VOICE_ENABLED   (optional)  "1" = speak the voice-join greeting
+"""
+
+import asyncio
+import os
+import re
+import time
+
+import discord
+from discord.ext import commands
+
+from gemini import GeminiError, generate_text
+from keepalive import start_keepalive
+from personas import AGENTS, BY_KEY
+from routing import REEL_CHAIN, agents_list_text, clean_question, detect_agent
+from voice_greeting import speak_greeting, voice_available
+
+# ---------------------------------------------------------------- config
+
+def _load_dotenv():
+    """Tiny .env loader for local runs (no python-dotenv dependency)."""
+    path = os.path.join(os.path.dirname(__file__), ".env")
+    if not os.path.isfile(path):
+        return
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
+TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0") or 0)
+COOLDOWN_SECONDS = 8  # per user, between agent replies
+
+intents = discord.Intents.default()
+intents.members = True          # needed for the join greeting
+intents.message_content = True  # needed to read names in messages
+intents.voice_states = True     # needed for the voice-join greeting
+
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+bot.remove_command("help")
+
+_webhooks = {}   # channel_id -> discord.Webhook
+_last_call = {}  # user_id -> timestamp (cooldown)
+
+
+# ---------------------------------------------------------------- helpers
+
+def _in_agents_channel(message):
+    if CHANNEL_ID and message.channel.id != CHANNEL_ID:
+        return False
+    return True
+
+
+async def _target_channel(guild):
+    """Where greetings go: CHANNEL_ID, else #editz-agents, else system/first."""
+    if CHANNEL_ID:
+        ch = guild.get_channel(CHANNEL_ID)
+        if ch is not None:
+            return ch
+    for ch in guild.text_channels:
+        if ch.name == "editz-agents":
+            return ch
+    if guild.system_channel is not None:
+        return guild.system_channel
+    for ch in guild.text_channels:
+        if ch.permissions_for(guild.me).send_messages:
+            return ch
+    return None
+
+
+async def _webhook_for(channel):
+    """Get-or-create the shared webhook for a channel (cached)."""
+    wh = _webhooks.get(channel.id)
+    if wh is not None:
+        return wh
+    try:
+        for existing in await channel.webhooks():
+            if existing.name == "Editz Agents":
+                _webhooks[channel.id] = existing
+                return existing
+        wh = await channel.create_webhook(name="Editz Agents")
+        _webhooks[channel.id] = wh
+        return wh
+    except discord.Forbidden:
+        print(f"[webhook] no Manage Webhooks permission in #{channel.name} — "
+              "using embed fallback (enable Manage Webhooks for real names/avatars)")
+        return None
+
+
+async def send_as_agent(channel, agent, content):
+    """Send `content` as the agent: own name + avatar via webhook.
+
+    Fallback (no webhook permission): an embed from the bot with the
+    agent's name, colour and avatar — still clearly that agent.
+    """
+    content = content[:1900]  # keep under Discord's 2000-char limit
+    wh = await _webhook_for(channel)
+    if wh is not None:
+        try:
+            await wh.send(content, username=agent.display_name,
+                          avatar_url=agent.avatar_url)
+            return
+        except discord.HTTPException:
+            pass
+    embed = discord.Embed(description=content, color=agent.color)
+    embed.set_author(name=agent.display_name, icon_url=agent.avatar_url)
+    await channel.send(embed=embed)
+
+
+async def ask_agent(channel, agent, question):
+    """Ask Gemini with the agent's persona, reply as that agent."""
+    question = question or "Introduce yourself briefly and ask what I need."
+    try:
+        async with channel.typing():
+            reply, _model = await asyncio.to_thread(
+                generate_text, question, agent.system)
+    except GeminiError as exc:
+        reply = f"⚠️ {exc}"
+    await send_as_agent(channel, agent, reply)
+    return reply
+
+
+# ---------------------------------------------------------------- join greeting (first-class)
+
+async def greet_member(guild, member, kind="join"):
+    """All 6 agents greet `member` in the agents channel.
+
+    kind="join"        -> member just joined the server
+    kind="voice"       -> member just joined a voice channel
+    kind="replay"      -> !greet command
+    """
+    channel = await _target_channel(guild)
+    if channel is None:
+        return
+    mention = member.mention
+    if kind == "voice":
+        await channel.send(
+            f"🎧 {mention} voice channel-e elo! Team ready — naam dhore dako! 👇")
+    elif kind == "join":
+        await channel.send(
+            f"🎉 {mention} server-e elo! **Editz Agents** team tomake welcome janacche 👇")
+    for agent in AGENTS:
+        text = (agent.greeting if kind != "voice" else agent.welcome_back)
+        await send_as_agent(channel, agent, text.format(mention=mention))
+        await asyncio.sleep(1.0)
+
+
+@bot.event
+async def on_member_join(member):
+    print(f"[join] {member} joined {member.guild.name} — greeting...")
+    await greet_member(member.guild, member, kind="join")
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    # Only a fresh JOIN (was in no voice channel, now in one).
+    if before.channel is None and after.channel is not None:
+        print(f"[voice-join] {member} joined voice #{after.channel.name}")
+        await greet_member(member.guild, member, kind="voice")
+        # Optional spoken greeting (needs VOICE_ENABLED=1 + ffmpeg).
+        if voice_available():
+            spoken = await speak_greeting(
+                bot, after.channel,
+                "Namaste! Editz Agents team ekhane. Research, Script, Voice, "
+                "Visual, Editor, DM — jaar naam dhore dakbe, sei uttor dibe!",
+                voice="Aoede",
+            )
+            print(f"[voice-greet] spoken={spoken}")
+
+
+@bot.event
+async def on_ready():
+    print(f"[ready] logged in as {bot.user} (id {bot.user.id})")
+    print(f"[ready] in {len(bot.guilds)} server(s); "
+          f"voice greeting available: {voice_available()}")
+    await bot.change_presence(activity=discord.Game(
+        name="6 agents • naam dhore dako 🎙️"))
+
+
+# ---------------------------------------------------------------- messages: call by name
+
+@bot.event
+async def on_message(message):
+    if message.author.bot or message.guild is None:
+        return  # ignore bots/webhooks + DMs (server bot only)
+    if not _in_agents_channel(message):
+        return
+    text = message.content or ""
+
+    # Reply-to-an-agent routes to that same agent.
+    reply_to_name = None
+    if message.reference and message.reference.resolved:
+        ref = message.reference.resolved
+        if isinstance(ref, discord.Message) and ref.webhook_id:
+            reply_to_name = re.sub(r"^[^\w]*", "", ref.author.display_name).strip()
+
+    agent = detect_agent(text, reply_to_name=reply_to_name)
+    if agent is not None and not text.strip().startswith("!"):
+        now = time.time()
+        last = _last_call.get(message.author.id, 0)
+        if now - last < COOLDOWN_SECONDS:
+            await message.channel.send(
+                f"⏳ Ektu wait koro {message.author.mention} — {agent.name} "
+                "reply likhche…")
+            return
+        _last_call[message.author.id] = now
+        question = clean_question(text, agent)
+        await ask_agent(message.channel, agent, question)
+        return
+
+    # @-mention the bot with no agent name -> show the team list.
+    if bot.user in message.mentions and agent is None:
+        await message.channel.send(agents_list_text())
+
+    await bot.process_commands(message)
+
+
+# ---------------------------------------------------------------- commands
+
+@bot.command(name="agents")
+async def cmd_agents(ctx):
+    await ctx.send(agents_list_text())
+
+
+@bot.command(name="help")
+async def cmd_help(ctx):
+    await ctx.send(
+        "**Editz Agents — Discord**\n\n"
+        "👉 Agent-ke **naam dhore dako**, sei agent-i uttor dibe:\n"
+        "`Research Agent, fitness niche-e 5-ta reel idea dao`\n"
+        "`Script Agent, ei idea-ta 25 sec script koro`\n"
+        "`Voice Agent, script-ta voice-ready koro`\n"
+        "`Visual Agent, perfume-er Flow prompt dao`\n"
+        "`Editor Agent, edit plan + export settings dao`\n"
+        "`DM Agent, STYLE keyword-er DM setup likho`\n\n"
+        "Commands:\n"
+        "`!agents` — 6 agent-er list\n"
+        "`!reel <topic>` — full One-Reel Flow (6 agents, ekbar-e)\n"
+        "`!greet` — team greeting abar\n"
+        "`!help` — ei help-ta\n\n"
+        "Server-e join korlei / voice channel-e dhuklei team nije theke "
+        "greet korbe. 🎉"
+    )
+
+
+@bot.command(name="greet")
+async def cmd_greet(ctx):
+    await greet_member(ctx.guild, ctx.author, kind="replay")
+
+
+@bot.command(name="reel")
+async def cmd_reel(ctx, *, topic: str = ""):
+    if not topic.strip():
+        await ctx.send("Topic dao — jemon: `!reel fitness tips`")
+        return
+    await ctx.send(f"🎬 **Ek Reel Banao** — topic: **{topic}**\n"
+                   "6 agents ek-ek kore kaj korche… ⏳")
+    prev = ""
+    for key, template in REEL_CHAIN:
+        agent = BY_KEY[key]
+        prompt = template.format(topic=topic, prev=prev)
+        prev = await ask_agent(ctx.channel, agent, prompt)
+        await asyncio.sleep(0.5)
+    await ctx.send("✅ Reel ready! Uporer 6-ta step check kore post koro. "
+                   "(Auto-post hoy na — post tumi korbe.)")
+
+
+# ---------------------------------------------------------------- main
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit(
+            "DISCORD_TOKEN set kora nei.\n"
+            "discord.com/developers-e giye bot banao, token copy koro, "
+            "ar env var DISCORD_TOKEN-e boshao (README.md dekho)."
+        )
+    start_keepalive()  # HTTP health endpoint for Render / UptimeRobot
+    bot.run(TOKEN)
