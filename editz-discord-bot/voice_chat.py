@@ -657,10 +657,19 @@ class DaveAwareDecryptor:
     debugging and is also visible via the fail counter in /health.
     """
 
-    def __init__(self, voice_client, classic, bump=None):
+    def __init__(self, voice_client, classic, bump=None,
+                 on_decrypt_fail=None):
         self.vc = voice_client
         self.classic = classic
         self._bump = bump or (lambda name, amount=1: None)
+        # Called (no args, never raises, never blocks) when a REAL
+        # DAVE decrypt fails — the manager uses it to flag this guild
+        # for a forced ratchet refresh (see _flag_ratchet_refresh):
+        # a stale decryptor (member rejoined / epoch changed since
+        # the last prepare) fails every packet until update_ratchets
+        # re-runs, and the missing-decryptor check alone cannot see
+        # it because the stale entry still EXISTS in the map.
+        self._on_decrypt_fail = on_decrypt_fail
         self._lock = threading.Lock()
         self._last_error = ""
 
@@ -762,6 +771,20 @@ class DaveAwareDecryptor:
             except Exception:
                 pass
             self._note("dave_decrypt_fail", exc)
+            # A real decrypt failure (not unknown-SSRC, not
+            # session-not-ready — those are separate branches above)
+            # means this sender's decryptor is missing OR stale.
+            # Flag the guild for a forced ratchet refresh: the
+            # watchdog reconciler re-runs update_ratchets from the
+            # CURRENT group, which rebuilds the map for rejoined /
+            # rekeyed members. The flag is just a timestamp — the
+            # refresh itself stays on the watchdog's async path, never
+            # on this hot reader thread.
+            try:
+                if self._on_decrypt_fail is not None:
+                    self._on_decrypt_fail()
+            except Exception:
+                pass
             raise _CryptoError("dave decrypt failed: %s" % exc) from exc
         self._note("dave_decrypt_ok")
         return plain
@@ -967,6 +990,16 @@ class VoiceChat:
         self._udp_keepalive_task = None
         self._last_dave_reconcile = {}  # guild_id -> epoch of last attempt
         self._last_ratchet_refresh = {}  # guild_id -> epoch of last refresh
+        # Guilds whose DAVE decryptor failed a real packet since the
+        # last refresh (guild_id -> epoch). Set on the reader thread
+        # by the decryptor's on_decrypt_fail callback; consumed by
+        # the watchdog reconciler, which force-refreshes the ratchets.
+        self._ratchet_refresh_needed = {}
+        # Frames kept across sink re-attaches (guild_id -> int): a
+        # re-attach replaces the ListenSink, whose frame counter
+        # starts at 0 — without this, /health shows frames 0 even
+        # after the user WAS heard (live: turns finalized, frames 0).
+        self._frames_kept = {}
 
     # -- counters ----------------------------------------------------
     def _bump(self, name, amount=1):
@@ -1251,6 +1284,11 @@ class VoiceChat:
 
     def _frames_total(self):
         total = 0
+        try:
+            total += sum(int(v or 0)
+                         for v in self._frames_kept.values())
+        except Exception:
+            pass
         for sink in list(self._sinks.values()):
             try:
                 total += sink.frames
@@ -1807,7 +1845,9 @@ class VoiceChat:
             if isinstance(old, DaveAwareDecryptor):
                 return True
             reader.decryptor = DaveAwareDecryptor(
-                vc, old, bump=lambda name: self._bump(name))
+                vc, old, bump=lambda name: self._bump(name),
+                on_decrypt_fail=lambda vc=vc:
+                self._flag_ratchet_refresh(vc))
             return True
         except Exception as exc:
             print(f"[voice] dave decryptor install failed: {exc}")
@@ -1830,6 +1870,20 @@ class VoiceChat:
                     vc.stop_listening()
             except Exception:
                 pass
+            # Keep the old sink's frame count: a re-attach replaces
+            # the ListenSink (counter restarts at 0), so without this
+            # /health shows frames 0 even after the user WAS heard
+            # (live: turns finalized, frames 0, because the watchdog
+            # re-attached mid-utterance). Frames are proof of hearing
+            # — they must survive the re-attach.
+            old_sink = self._sinks.get(guild.id)
+            if old_sink is not None:
+                try:
+                    self._frames_kept[guild.id] = \
+                        self._frames_kept.get(guild.id, 0) + \
+                        int(getattr(old_sink, "frames", 0) or 0)
+                except Exception:
+                    pass
             self._sinks.pop(guild.id, None)
             self._ensure_listening(guild, vc)
             try:
@@ -2191,7 +2245,22 @@ class VoiceChat:
                 missing.append(uid)
         return missing
 
-    def _refresh_dave_ratchets(self, guild, reason=""):
+    def _flag_ratchet_refresh(self, vc):
+        """Mark a guild for a FORCED ratchet refresh (reader-thread safe).
+
+        Called by the DAVE decryptor when a real packet fails to
+        decrypt. Only records a timestamp — the refresh itself runs
+        on the watchdog reconciler's async path. Never raises.
+        """
+        try:
+            guild = getattr(vc, "guild", None)
+            if guild is None:
+                return
+            self._ratchet_refresh_needed[guild.id] = time.time()
+        except Exception:
+            pass
+
+    def _refresh_dave_ratchets(self, guild, reason="", force=False):
         """Re-derive DAVE decryptors from the session's CURRENT group.
 
         The decryptor map is built by update_ratchets() inside
@@ -2212,6 +2281,14 @@ class VoiceChat:
         and a refresh cannot help — the next real transition will.
         Rate-limited to one attempt per guild per 10s. Returns True
         when a refresh was attempted. Never raises.
+
+        force=True skips the missing-decryptor check and rebuilds the
+        map unconditionally: a STALE decryptor (member rejoined or
+        the epoch changed since the last prepare) still EXISTS in the
+        map, so get_decryption_stats does not raise for it — but
+        every packet from that member fails to decrypt. Only the
+        decrypt-failure flag (see _flag_ratchet_refresh) can see that
+        case, and it calls this with force=True.
         """
         try:
             now = time.time()
@@ -2238,9 +2315,12 @@ class VoiceChat:
                 return False
             # Who is in this voice channel right now (excluding the
             # bot itself)? A member in the group but WITHOUT a
-            # decryptor is the stale-ratchet case this fixes.
+            # decryptor is the stale-ratchet case this fixes. With
+            # force=True (decrypt-failure flag) the map is rebuilt
+            # regardless — a stale entry still exists, so the check
+            # below cannot see it.
             missing = self._members_without_decryptor(vc, session)
-            if not missing:
+            if not missing and not force:
                 return False
             last = self._last_ratchet_refresh.get(guild.id, 0)
             if now - last < 10:
@@ -2255,7 +2335,9 @@ class VoiceChat:
             self._bump("dave_ratchet_refreshes")
             print(f"[voice] dave ratchet refresh in {guild.name} "
                   f"({reason}): prepare_transition(0, v{version}) "
-                  f"for {len(missing)} member(s) without a decryptor")
+                  f"for {len(missing)} member(s) without a decryptor"
+                  + (" (forced: stale decryptor suspected)"
+                     if force and not missing else ""))
             return True
         except Exception as exc:
             print(f"[voice] dave ratchet refresh error: {exc}")
@@ -2299,6 +2381,15 @@ class VoiceChat:
                 # the last prepare have no decryptor, so every one
                 # of their packets fails with NoDecryptorForUser.
                 self._refresh_dave_ratchets(guild, reason="reconcile")
+                # A real decrypt failure since the last pass means a
+                # decryptor is STALE (not missing — the entry exists
+                # but its key material is from an old epoch). Rebuild
+                # the map unconditionally; the flag re-arms itself on
+                # the next failure if the problem persists.
+                if self._ratchet_refresh_needed.pop(guild.id, None) \
+                        is not None:
+                    self._refresh_dave_ratchets(
+                        guild, reason="decrypt-failure", force=True)
                 return
             try:
                 pending = getattr(conn, "dave_pending_transitions", None)

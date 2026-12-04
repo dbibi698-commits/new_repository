@@ -9,7 +9,7 @@ Models (same as the Editz Agents Android app v1.1.0):
   TTS:  gemini-3.1-flash-tts-preview -> gemini-2.5-flash-preview-tts ->
     gemini-3.8-flash-tts -> Edge TTS (free, no key; fallback when the
     shared-project Gemini TTS quota 429s on every model — see
-    generate_speech and edge_tts.py).
+    generate_speech and edge_tts_fallback.py).
 
 IMPORTANT: gemini-3.8-flash REJECTS temperature / top_p / top_k — the
 request body contains ONLY maxOutputTokens (plus responseModalities /
@@ -34,8 +34,8 @@ import time
 
 import requests
 
-from edge_tts import edge_speak as _edge_speak
-from edge_tts import edge_voice_for as _edge_voice_for
+from edge_tts_fallback import edge_speak as _edge_speak
+from edge_tts_fallback import edge_voice_for as _edge_voice_for
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]

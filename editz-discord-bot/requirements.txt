@@ -6,5 +6,5 @@ PyNaCl>=1.5
 # a static ffmpeg used for speaking. libopus comes from build_opus.py.
 imageio-ffmpeg>=0.5
 # Edge TTS (Microsoft, free, no key) — the speaking fallback when the
-# shared-project Gemini TTS quota 429s on every model (see edge_tts.py).
+# shared-project Gemini TTS quota 429s on every model (see edge_tts_fallback.py).
 edge-tts>=6.1

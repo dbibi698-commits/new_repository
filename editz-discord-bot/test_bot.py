@@ -2661,6 +2661,97 @@ _KA.set_status(dave_ratchet_refreshes=2)
 check("keepalive _status accepts dave_ratchet_refreshes",
       _KA._status.get("dave_ratchet_refreshes") == 2)
 
+# --- Decrypt-failure -> forced ratchet refresh (live 2026-12-04:
+# dave_decrypt_fail 41-104 per agent while ok 76-211, speaking events
+# seen but frames 0. The missing-decryptor check alone cannot see a
+# STALE decryptor: the entry still EXISTS in the map after a member
+# rejoins / the epoch changes, so get_decryption_stats does not raise
+# — but every packet from that member fails with a key error. Only a
+# real decrypt failure can see that case, so it flags the guild and
+# the watchdog force-refreshes the ratchets from the current group.
+_fail_flag = {"n": 0}
+_d_counts_f, _d_bump_f = _dave_counts()
+_d_sess_f = _FakeDaveSession(fail=True,
+                             fail_with="Failed to decrypt: bad key")
+_d_vc_f = _FakeDaveVC({1234: 999},
+                      _FakeDaveConn(dave=1, session=_d_sess_f))
+_d_dec_f = VC.DaveAwareDecryptor(
+    _d_vc_f, _FakeClassicDecryptor(), bump=_d_bump_f,
+    on_decrypt_fail=lambda: _fail_flag.__setitem__("n", 1))
+try:
+    _d_dec_f.decrypt_rtp(_FakeRTPPacket(1234))
+    _fail_raised = False
+except Exception:
+    _fail_raised = True
+check("decrypt failure flags a ratchet refresh (stale-key error)",
+      _fail_raised and _fail_flag["n"] == 1
+      and _d_counts_f.get("dave_decrypt_fail") == 1)
+# Unknown SSRC is NOT a decryptor problem — it must not flag.
+_fail_flag2 = {"n": 0}
+_d_dec_u = VC.DaveAwareDecryptor(
+    _FakeDaveVC({}, _FakeDaveConn(dave=1, session=_FakeDaveSession())),
+    _FakeClassicDecryptor(),
+    on_decrypt_fail=lambda: _fail_flag2.__setitem__("n", 1))
+try:
+    _d_dec_u.decrypt_rtp(_FakeRTPPacket(9999))
+except Exception:
+    pass
+check("unknown SSRC does not flag a ratchet refresh",
+      _fail_flag2["n"] == 0)
+
+# Force refresh rebuilds the map even when nobody is MISSING one.
+_sess_ff = _FakeDaveSession(ready=True, epoch=36,
+                            group_ids=[1111, 999, 555])
+_ff_mgr = _rf_mgr_for(_sess_ff)
+check("force refresh rebuilds the map with no missing members",
+      _ff_mgr._refresh_dave_ratchets(_guild, reason="test",
+                                     force=True) is True
+      and _sess_ff.prepare_calls == [(0, 1)])
+
+# Reconciler force-refreshes a flagged guild (ready session, every
+# member has a decryptor — the plain check would do nothing).
+_rec_ff = _rf_mgr_for(_FakeDaveSession(
+    ready=True, epoch=36, group_ids=[1111, 999, 555]))
+_rec_ff._ratchet_refresh_needed[111] = time.time()
+_rec_ff._reconcile_dave_session(_guild)
+_sess_rec_ff = _rec_ff._vcs[111]._connection.dave_session
+check("reconciler force-refreshes a decrypt-failure-flagged guild",
+      _sess_rec_ff.prepare_calls == [(0, 1)]
+      and 111 not in _rec_ff._ratchet_refresh_needed)
+_rec_nf = _rf_mgr_for(_FakeDaveSession(
+    ready=True, epoch=36, group_ids=[1111, 999, 555]))
+_rec_nf._reconcile_dave_session(_guild)
+check("reconciler does nothing for an unflagged ready guild",
+      _rec_nf._vcs[111]._connection.dave_session.prepare_calls == [])
+
+# Frames survive a sink re-attach (live: turns finalized, frames 0,
+# because the watchdog re-attached mid-utterance and the new sink's
+# counter started at 0 — /health then claimed nobody was heard).
+class _FakeSinkFrames:
+    def __init__(self, frames):
+        self.frames = frames
+
+
+class _FakeVCListen:
+    def is_listening(self):
+        return True
+
+    def stop_listening(self):
+        return None
+
+
+_fr_mgr = VC.VoiceChat(_fbot)
+_fr_mgr._sinks[111] = _FakeSinkFrames(7)
+_fr_mgr._ensure_listening = lambda guild, vc: _fr_mgr._sinks.__setitem__(
+    guild.id, _FakeSinkFrames(0))
+check("frames survive a sink re-attach",
+      _fr_mgr.force_relisten(_guild, _FakeVCListen()) is True
+      and _fr_mgr._frames_kept.get(111) == 7
+      and _fr_mgr._frames_total() == 7)
+_fr_mgr._sinks[111] = _FakeSinkFrames(3)
+check("_frames_total sums kept + live sink frames",
+      _fr_mgr._frames_total() == 10)
+
 # Startup refresh-then-tone: the tone plays only AFTER the refresh,
 # so it is the cross-bot hearing proof instead of the traffic that
 # fails (live: tones at connect failed 30x before any refresh ran).
@@ -3753,7 +3844,18 @@ os.environ.pop("GEMINI_API_KEY_SCRIPT", None)
 # went silent even though they heard fine. generate_speech now falls
 # back to free Edge TTS (no key) after all Gemini models fail; Gemini
 # stays first so it resumes when its quota recovers.
-import edge_tts as _edge_mod
+import edge_tts_fallback as _edge_mod
+
+# REGRESSION (live 2026-12-04, commit a839c6db): the fallback module
+# was named edge_tts.py and SHADOWED the installed edge-tts package,
+# so `import edge_tts` inside _synth_async imported the module itself
+# and every Edge call died with AttributeError ("module 'edge_tts'
+# has no attribute 'Communicate'"). The installed package must expose
+# Communicate AND must not be our module.
+import edge_tts as _edge_pkg
+check("edge-tts package is real (not shadowed by our module)",
+      _edge_pkg is not _edge_mod
+      and hasattr(_edge_pkg, "Communicate"))
 
 check("edge_voice_for covers all six agents",
       all(_edge_mod.edge_voice_for(k).endswith("Neural")
@@ -3764,7 +3866,8 @@ check("edge_voice_for covers all six agents",
                 "dm")}) == 6)
 check("edge_voice_for maps Gemini voice names + unknown default",
       _edge_mod.edge_voice_for(None, "Kore") == "en-IN-NeerjaNeural"
-      and _edge_mod.edge_voice_for(None, "Zephyr") == "en-GB-MaisieNeural"
+      and _edge_mod.edge_voice_for(None, "Zephyr") == "mr-IN-AarohiNeural"
+      and _edge_mod.edge_voice_for(None, "Sulafat") == "bn-IN-TanishaaNeural"
       and _edge_mod.edge_voice_for("nobody") == _edge_mod.EDGE_VOICE_DEFAULT
       and _edge_mod.edge_voice_for() == _edge_mod.EDGE_VOICE_DEFAULT)
 
@@ -3787,9 +3890,9 @@ G._edge_speak = _fake_edge_ok
 _ae, _me = G.generate_speech("hi", "Aoede", agent_key="script",
                               timeout=25)
 check("Edge fallback speaks when all Gemini TTS models 429",
-      _ae == b"EDGE-MP3" and _me == "edge-tts:en-GB-SoniaNeural")
+      _ae == b"EDGE-MP3" and _me == "edge-tts:hi-IN-SwaraNeural")
 check("Edge fallback uses the CALLED agent's Edge voice",
-      _edge_seen.get("voice") == "en-GB-SoniaNeural")
+      _edge_seen.get("voice") == "hi-IN-SwaraNeural")
 G._edge_speak = _fake_edge_fail
 _af, _rf = G.generate_speech("hi", "Aoede", agent_key="script",
                               timeout=25)

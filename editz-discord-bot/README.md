@@ -230,9 +230,10 @@ long-lived (revoke na korle).
   2.5-flash-preview-tts → 3.8-flash-tts). Kintu 6-ta key EKI Gemini
   project-e, tai free-tier TTS quota sesh hole 3-ta model-i ek sathe
   429 dey — tokhon bot Edge TTS (Microsoft, free, key lage na) diye
-  bole, prottek agent NIJER Edge voice-e (Research=Neerja,
-  Script=Sonia, Voice=Aria, Visual=Natasha, Editor=Jenny,
-  DM=Maisie). Gemini quota fire ele bot nije theke Gemini-te fire
+  bole, prottek agent NIJER Indian neural voice-e (Research=Neerja
+  en-IN, Script=Swara hi-IN, Voice=Tanishaa bn-IN, Visual=Kavya
+  hi-IN, Editor=Nabanita bn-BD, DM=Aarohi mr-IN — sob neural, manush-er
+  moto shonay). Gemini quota fire ele bot nije theke Gemini-te fire
   jay. `/health`-e `tts_engine` dekhay kon engine-e bolche, ar
   `last_voice_error`-e kon model/key 429 diyeche lekha thake.
 - **Per-agent alada account:** ekhon 6 agents-er NIJER Discord bot
