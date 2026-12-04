@@ -71,7 +71,7 @@ from scheduler import is_schedule_request as _is_schedule
 VOICE_CHANNEL_NAME = "general"       # join this voice channel (case-insensitive)
 SILENCE_SECONDS = 0.7                # end of speech: no audio for this long
 MIN_UTTERANCE_SECONDS = 0.4          # ignore blips shorter than this
-MAX_UTTERANCE_SECONDS = 30.0         # force-finalize a very long utterance
+MAX_UTTERANCE_SECONDS = 15.0         # force-finalize a very long utterance
 DEAF_SECONDS = 0.5                   # ignore audio right after we stop speaking
 FRAME_BYTES = 3840                   # 20ms of 48kHz stereo s16le PCM
 BYTES_PER_SECOND = 192000            # 48kHz * 2 channels * 2 bytes
@@ -207,6 +207,10 @@ _BOT_USER_IDS = set()  # discord user ids of the agent bots
 _BOT_USER_BY_KEY = {}  # agent_key -> discord user id
 _GREET_COOLDOWNS = {}  # (guild_id, user_id) -> epoch of last greeting
 _HANDSHAKE_PATCHED = False
+# Handshake-patch call counts (module-level: the patch is shared by
+# all managers; VoiceChat.status() merges these into its counters).
+_HANDSHAKE_STATS = {"dave_prepare_calls": 0, "dave_prepare_ok": 0,
+                    "dave_execute_calls": 0, "dave_execute_ok": 0}
 
 
 def register_manager(agent_key, manager):
@@ -300,8 +304,10 @@ def install_dave_handshake_patch():
                 except Exception:
                     version = 0
             if session is not None and version > 0:
+                _HANDSHAKE_STATS["dave_prepare_calls"] += 1
                 try:
                     session.prepare_transition(transition_id, version)
+                    _HANDSHAKE_STATS["dave_prepare_ok"] += 1
                     print(f"[voice] dave prepare_transition("
                           f"{transition_id}, v{version}) before "
                           f"transition-ready")
@@ -323,15 +329,23 @@ def install_dave_handshake_patch():
                 version = 0
             if session is None or version <= 0:
                 return
+            _HANDSHAKE_STATS["dave_execute_calls"] += 1
             try:
                 ok = session.execute_transition(transition_id)
             except Exception as exc:
                 print(f"[voice] dave execute_transition failed: {exc}")
                 return
+            if ok:
+                _HANDSHAKE_STATS["dave_execute_ok"] += 1
             if ok is False:
                 try:
+                    _HANDSHAKE_STATS["dave_prepare_calls"] += 1
                     session.prepare_transition(transition_id, version)
-                    session.execute_transition(transition_id)
+                    _HANDSHAKE_STATS["dave_prepare_ok"] += 1
+                    _HANDSHAKE_STATS["dave_execute_calls"] += 1
+                    ok2 = session.execute_transition(transition_id)
+                    if ok2:
+                        _HANDSHAKE_STATS["dave_execute_ok"] += 1
                     print(f"[voice] dave prepare+execute retry for "
                           f"transition {transition_id}")
                 except Exception as exc:
@@ -387,6 +401,31 @@ _ZERO_COUNTERS = {
     # times the decryptor map was re-derived from the current group
     # because a member had no decryptor.
     "dave_ratchet_refreshes": 0,
+    # DAVE decrypt-fail breakdown (the three sum to dave_decrypt_fail):
+    # session not ready, unknown SSRC, real decrypt error.
+    "dave_fail_not_ready": 0, "dave_fail_unknown_ssrc": 0,
+    "dave_fail_decrypt": 0,
+    # Turn-discard diagnostics (ListenSink.take_finished): utterances
+    # dropped as short noise blips or as silence, and the peak /
+    # seconds of the most recent discard.
+    "turns_discarded_short": 0, "turns_discarded_silence": 0,
+    "last_discard_peak": 0, "last_discard_seconds": 0.0,
+    # DAVE handshake patch (see install_dave_handshake_patch): how many
+    # prepare/execute calls the patch made and how many succeeded.
+    "dave_prepare_calls": 0, "dave_prepare_ok": 0,
+    "dave_execute_calls": 0, "dave_execute_ok": 0,
+    # Voice-WS observer (see _install_dave_ws_observer): DAVE-related
+    # websocket messages actually seen, and binary MLS errors.
+    "dave_ws_ready": 0, "dave_ws_session_desc": 0,
+    "dave_ws_prepare_transition": 0, "dave_ws_execute_transition": 0,
+    "dave_ws_prepare_epoch": 0, "dave_ws_mls_proposals": 0,
+    "dave_ws_mls_proposals_error": 0, "dave_ws_mls_commit": 0,
+    "dave_ws_mls_commit_error": 0, "dave_ws_mls_welcome": 0,
+    "dave_ws_mls_welcome_error": 0, "dave_ws_mls_external_sender": 0,
+    "dave_ws_last_error": "",
+    # Stuck-session re-init (_reconcile_dave_session): fresh key
+    # packages sent to kick a handshake that never completes.
+    "dave_reinit_calls": 0, "dave_reinit_ok": 0,
 }
 
 # What "do the REAL work" means per agent: the concrete work product
@@ -736,10 +775,13 @@ class DaveAwareDecryptor:
             user_id = None
         if user_id is None:
             self._note("dave_unknown_ssrc")
+            self._note("dave_decrypt_fail")
+            self._note("dave_fail_unknown_ssrc")
             raise _CryptoError("dave: unknown ssrc %s" % packet.ssrc)
         session = self._dave_session()
         if session is None or not getattr(session, "ready", False):
             self._note("dave_decrypt_fail", "dave session not ready")
+            self._note("dave_fail_not_ready")
             raise _CryptoError("dave: session not ready")
         # Layer 1: classic transport decrypt -> MLS-encrypted frame.
         frame = self.classic.decrypt_rtp(packet)
@@ -771,6 +813,7 @@ class DaveAwareDecryptor:
             except Exception:
                 pass
             self._note("dave_decrypt_fail", exc)
+            self._note("dave_fail_decrypt")
             # A real decrypt failure (not unknown-SSRC, not
             # session-not-ready — those are separate branches above)
             # means this sender's decryptor is missing OR stale.
@@ -828,10 +871,16 @@ class ListenSink:
     take_finished() for utterances ended by silence.
     """
 
-    def __init__(self, on_frame=None):
+    def __init__(self, on_frame=None, bump=None, set_stat=None,
+                 allow_bot=None):
         from discord.ext.voice_recv import BasicSink
         self._lock = threading.Lock()
         self._on_frame = on_frame  # manager callback: a frame arrived
+        self._bump = bump or (lambda name, amount=1: None)
+        self._set_stat = set_stat or (lambda name, value: None)
+        # (user_id) -> bool: accept bot audio while a bot-turn window
+        # is open (crosstest / ambient talk). None = never accept bots.
+        self._allow_bot = allow_bot
         self._buffers = {}  # user_id -> {"pcm": bytearray, "last": float}
         self._sink = BasicSink(self._on_audio)
         # Live-receive proof: every audio frame that reaches the sink.
@@ -847,8 +896,15 @@ class ListenSink:
 
     def _on_audio(self, user, data):
         try:
-            if user is None or getattr(user, "bot", False):
+            if user is None:
                 return
+            if getattr(user, "bot", False):
+                # Agent bots are ignored UNLESS a bot-turn window is open
+                # (crosstest / ambient talk) and this id is a known agent
+                # bot — otherwise one bot's speech would loop the others.
+                if not (self._allow_bot is not None
+                        and self._allow_bot(user.id)):
+                    return
             pcm = getattr(data, "pcm", b"")
             if not pcm:
                 return
@@ -893,12 +949,19 @@ class ListenSink:
                     continue
                 elif seconds < MIN_UTTERANCE_SECONDS:
                     del self._buffers[user_id]  # noise blip
+                    self._bump("turns_discarded_short")
+                    self._set_stat("last_discard_seconds", seconds)
                     continue
                 del self._buffers[user_id]
                 ready.append((user_id, bytes(pcm)))
         out = []
         for user_id, pcm in ready:
-            if wav_peak(pcm) < MIN_PEAK:
+            peak = wav_peak(pcm)
+            if peak < MIN_PEAK:
+                self._bump("turns_discarded_silence")
+                self._set_stat("last_discard_peak", peak)
+                self._set_stat("last_discard_seconds",
+                               len(pcm) / BYTES_PER_SECOND)
                 continue  # silence / background noise only
             wav = build_wav(pcm)
             if wav:
@@ -997,6 +1060,8 @@ class VoiceChat:
         self._udp_keepalive_counter = {}  # guild_id -> int
         self._udp_keepalive_task = None
         self._last_dave_reconcile = {}  # guild_id -> epoch of last attempt
+        self._last_dave_reinit = {}  # guild_id -> epoch of last re-init
+        self._dave_reinit_needed = {}  # guild_id -> epoch flag (NoGroup)
         self._last_ratchet_refresh = {}  # guild_id -> epoch of last refresh
         # Guilds whose DAVE decryptor failed a real packet since the
         # last refresh (guild_id -> epoch). Set on the reader thread
@@ -1015,6 +1080,14 @@ class VoiceChat:
         try:
             with self._counter_lock:
                 self._counters[name] = self._counters.get(name, 0) + amount
+        except Exception:
+            pass
+
+    def _set_counter(self, name, value):
+        """Set a counter to an exact value (last-seen diagnostics)."""
+        try:
+            with self._counter_lock:
+                self._counters[name] = value
         except Exception:
             pass
 
@@ -1332,6 +1405,10 @@ class VoiceChat:
                 pass
         with self._counter_lock:
             counters = dict(self._counters)
+        # Handshake-patch counts are module-level (the patch is shared
+        # by all managers) — merge them in so every status() shows them.
+        for _key, _value in _HANDSHAKE_STATS.items():
+            counters[_key] = counters.get(_key, 0) + _value
         counters["ack_clips_cached"] = len(self._ack_clips)
         counters["tts_engine"] = self._tts_engine
         counters["listening"] = listening
@@ -1837,7 +1914,11 @@ class VoiceChat:
         except Exception:
             pass
         try:
-            sink = ListenSink(on_frame=self._clear_hearing_error)
+            sink = ListenSink(
+                on_frame=self._clear_hearing_error,
+                bump=self._bump, set_stat=self._set_counter,
+                allow_bot=lambda uid, gid=guild.id:
+                bot_turns_allowed(gid) and uid in _BOT_USER_IDS)
             vc.listen(sink.sink)
             self._sinks[guild.id] = sink
             self._bump("sink_attaches")
@@ -1864,14 +1945,112 @@ class VoiceChat:
             if old is None:
                 return False
             if isinstance(old, DaveAwareDecryptor):
+                self._install_dave_ws_observer(guild, vc)
                 return True
             reader.decryptor = DaveAwareDecryptor(
                 vc, old, bump=lambda name: self._bump(name),
                 on_decrypt_fail=lambda vc=vc:
                 self._flag_ratchet_refresh(vc))
+            self._install_dave_ws_observer(guild, vc)
             return True
         except Exception as exc:
             print(f"[voice] dave decryptor install failed: {exc}")
+            return False
+
+    def _install_dave_ws_observer(self, guild, vc):
+        """Observe (never block) the voice websocket's DAVE traffic.
+
+        discord.py 2.7.1 processes DAVE welcome/commit on the voice WS
+        but the handshake patch can only fire when those messages
+        ARRIVE — live, the session stays pending with epoch 0, so we
+        need proof of whether the server sends anything at all. This
+        wraps (per voice client, idempotent):
+        - ws._hook: counts JSON DAVE ops (READY 2, SESSION_DESCRIPTION
+          4, PREPARE_TRANSITION 21, EXECUTE_TRANSITION 22,
+          PREPARE_EPOCH 24) — the hook is chained, the original still
+          runs.
+        - ws.received_binary_message: counts binary MLS ops (25
+          external sender, 27 proposals, 29 commit, 30 welcome) and
+          CATCHES their exceptions — discord.py has no try/except
+          there, so a process_proposals NoGroup raise would kill the
+          WS poll task while UDP keeps flowing (connected but deaf).
+          A NoGroup error flags the guild for a session re-init (see
+          _reconcile_dave_session). Never raises, never blocks the WS.
+        """
+        try:
+            ws = getattr(vc, "ws", None)
+            if ws is None:
+                return False
+            if getattr(ws, "_dave_observer_installed", False):
+                return True
+            orig_hook = getattr(ws, "_hook", None)
+
+            async def _hook(_ws, msg):
+                try:
+                    op = msg.get("op") if isinstance(msg, dict) else None
+                    if op == 2:
+                        self._bump("dave_ws_ready")
+                    elif op == 4:
+                        self._bump("dave_ws_session_desc")
+                    elif op == 21:
+                        self._bump("dave_ws_prepare_transition")
+                    elif op == 22:
+                        self._bump("dave_ws_execute_transition")
+                    elif op == 24:
+                        self._bump("dave_ws_prepare_epoch")
+                except Exception:
+                    pass
+                if orig_hook is not None:
+                    try:
+                        await orig_hook(_ws, msg)
+                    except Exception:
+                        pass
+
+            ws._hook = _hook
+            orig_rbm = getattr(ws, "received_binary_message", None)
+            if orig_rbm is not None:
+                async def _rbm(msg):
+                    op = None
+                    try:
+                        op = msg[2] if len(msg) > 2 else None
+                        if op == 25:
+                            self._bump("dave_ws_mls_external_sender")
+                        elif op == 27:
+                            self._bump("dave_ws_mls_proposals")
+                        elif op == 29:
+                            self._bump("dave_ws_mls_commit")
+                        elif op == 30:
+                            self._bump("dave_ws_mls_welcome")
+                    except Exception:
+                        pass
+                    try:
+                        return await orig_rbm(msg)
+                    except Exception as exc:
+                        # NEVER let a DAVE binary error kill the WS
+                        # poll task — see docstring.
+                        try:
+                            text = str(exc)
+                            if op == 27:
+                                self._bump(
+                                    "dave_ws_mls_proposals_error")
+                            elif op == 29:
+                                self._bump("dave_ws_mls_commit_error")
+                            elif op == 30:
+                                self._bump("dave_ws_mls_welcome_error")
+                            self._set_counter("dave_ws_last_error",
+                                              text[:200])
+                            if "NoGroup" in text:
+                                self._dave_reinit_needed[guild.id] = \
+                                    time.time()
+                        except Exception:
+                            pass
+                        return None
+
+                ws.received_binary_message = _rbm
+            ws._dave_observer_installed = True
+            return True
+        except Exception as exc:
+            print(f"[voice] dave ws observer install failed: {exc}")
             return False
 
     def force_relisten(self, guild, vc=None):
@@ -2211,7 +2390,7 @@ class VoiceChat:
         # unencrypted. Only runs when connected (all checks above
         # passed); never raises.
         try:
-            self._reconcile_dave_session(guild)
+            await self._reconcile_dave_session(guild)
         except Exception as exc:
             print(f"[voice] dave reconcile error: {exc}")
         # Healthy pass: connection + sink + reader + WS all good —
@@ -2364,15 +2543,19 @@ class VoiceChat:
             print(f"[voice] dave ratchet refresh error: {exc}")
             return False
 
-    def _reconcile_dave_session(self, guild):
+    async def _reconcile_dave_session(self, guild):
         """Retry a stuck DAVE handshake (watchdog safety net).
 
         If the connection has a DAVE session (protocol_version > 0)
         that is NOT ready: prepare every pending transition; if there
         is none pending but the session has an established group
         (epoch is not None), prepare transition 0 as a last resort.
-        Rate-limited to one attempt per guild per 30s. Logs every
-        action. Never raises.
+        If the session has NO group at all (epoch None, nothing
+        pending), re-init it so a fresh MLS key package is sent — the
+        server only creates the group (and sends the welcome that
+        triggers prepare) after it sees our key package. Rate-limited
+        to one attempt per guild per 30s (prepare) / 60s (re-init).
+        Logs every action. Never raises.
         """
         try:
             now = time.time()
@@ -2423,6 +2606,38 @@ class VoiceChat:
             except Exception:
                 established = False
             if not tids and not established:
+                # STUCK HANDSHAKE (proven live 2026-12-04): the session
+                # has no group (epoch None) and no pending transition,
+                # so prepare_transition is a no-op and the session can
+                # NEVER become ready on its own — the server only
+                # creates the group (and sends the welcome that
+                # triggers prepare) after it sees our MLS key package.
+                # Send a FRESH key package via reinit_dave_session():
+                # the server then creates the group and welcomes us.
+                # Fires only once the normal welcome has had 60s to
+                # arrive (or immediately when the WS observer flagged
+                # a NoGroup proposals error), rate-limited to one
+                # re-init per guild per 60s. Never disturbs a ready
+                # session (ready returns above); a groupless session
+                # has nothing to lose.
+                last_reinit = self._last_dave_reinit.get(guild.id, 0)
+                flagged = self._dave_reinit_needed.get(guild.id, 0)
+                since_conn = now - self._connected_since.get(guild.id, 0)
+                if now - last_reinit < 60:
+                    return
+                if not flagged and since_conn <= 60:
+                    return
+                self._last_dave_reinit[guild.id] = now
+                self._dave_reinit_needed.pop(guild.id, None)
+                self._bump("dave_reinit_calls")
+                try:
+                    await conn.reinit_dave_session()
+                    self._bump("dave_reinit_ok")
+                    print(f"[voice] dave re-init: fresh key package "
+                          f"sent in {guild.name} "
+                          f"(flagged={bool(flagged)})")
+                except Exception as exc:
+                    print(f"[voice] dave re-init failed: {exc}")
                 return
             last = self._last_dave_reconcile.get(guild.id, 0)
             if now - last < 30:

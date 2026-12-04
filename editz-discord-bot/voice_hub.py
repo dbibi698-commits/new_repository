@@ -150,6 +150,9 @@ def aggregate_agent_status():
             "dave_decrypt_ok": 0,
             "dave_decrypt_fail": 0,
             "turns_finalized": 0,
+            "dave_session_ready": None,
+            "dave_epoch": None,
+            "dave_session_status": None,
             "last_error": "",
             "guilds": [],
         }
@@ -172,6 +175,9 @@ def aggregate_agent_status():
                 except (TypeError, ValueError):
                     entry[field] = 0
             entry["last_error"] = status.get("last_voice_error") or ""
+            entry["dave_session_ready"] = status.get("dave_session_ready")
+            entry["dave_epoch"] = status.get("dave_epoch")
+            entry["dave_session_status"] = status.get("dave_session_status")
         out[key] = entry
     return out
 
@@ -423,6 +429,17 @@ def _turn_counters(manager):
         return 0, 0, 0
 
 
+def _dave_ok(manager):
+    """dave_decrypt_ok from a manager's status (0 when unknown)."""
+    if manager is None:
+        return 0
+    status = _manager_status(manager)
+    try:
+        return int(status.get("dave_decrypt_ok") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 async def run_crosstest(guild, target_key="research", max_wait=20.0,
                         poll_interval=1.0):
     """Live cross-bot hearing test (used by !crosstest).
@@ -441,6 +458,7 @@ async def run_crosstest(guild, target_key="research", max_wait=20.0,
         target = get_manager_for(target_key)
         voice_mgr = get_manager_for("voice")
         base_turns, base_replies, base_frames = _turn_counters(target)
+        base_dave_ok = _dave_ok(target)
         allow = getattr(voice_chat, "set_bot_turns_allowed", None)
         if callable(allow):
             try:
@@ -461,7 +479,12 @@ async def run_crosstest(guild, target_key="research", max_wait=20.0,
         deadline = time.time() + max_wait
         while time.time() < deadline:
             turns, replies, frames = _turn_counters(target)
-            if turns > base_turns or frames > base_frames:
+            # Heard = the listener DECRYPTED the speaker's packets
+            # (decrypt happens before the sink's bot filter, so it is
+            # the only proof for bot-to-bot audio) OR it buffered
+            # frames / finalized a turn from the speaker.
+            if (_dave_ok(target) > base_dave_ok
+                    or turns > base_turns or frames > base_frames):
                 result["heard"] = True
             if replies > base_replies:
                 result["replied"] = True

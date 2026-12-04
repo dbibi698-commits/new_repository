@@ -482,6 +482,31 @@ check("short blip discarded", _done2 == [])
 check("sink clear empties buffers",
       (lambda s: (s._on_audio(_FakeUser(444), _FakeData(_frame)),
                   s.clear(), len(s._buffers) == 0)[2])(_sink))
+# Discard diagnostics: short blip + silence are counted, not silent.
+_disc_bumps = {}
+_disc_stats = {}
+_sink_d = VC.ListenSink(
+    bump=lambda n, amount=1: _disc_bumps.__setitem__(
+        n, _disc_bumps.get(n, 0) + amount),
+    set_stat=lambda n, v: _disc_stats.__setitem__(n, v))
+_sink_d._on_audio(_FakeUser(555), _FakeData(_frame))
+_sink_d.take_finished(now=_time.time() + 3.0)
+check("sink counts short-blip discards",
+      _disc_bumps.get("turns_discarded_short") == 1)
+for _ in range(25):
+    _sink_d._on_audio(_FakeUser(556), _FakeData(b"\x00\x00" * 1920))
+_sink_d.take_finished(now=_time.time() + 1.5)
+check("sink counts silence discards with peak recorded",
+      _disc_bumps.get("turns_discarded_silence") == 1
+      and _disc_stats.get("last_discard_peak") == 0)
+# Bot audio: ignored by default, accepted inside a bot-turn window.
+_sink_b = VC.ListenSink()
+_sink_b._on_audio(_FakeUser(777, bot=True), _FakeData(_frame))
+check("sink ignores bot users by default", len(_sink_b._buffers) == 0)
+_sink_b2 = VC.ListenSink(allow_bot=lambda uid: uid == 777)
+_sink_b2._on_audio(_FakeUser(777, bot=True), _FakeData(_frame))
+check("sink accepts bot audio when allow_bot says yes",
+      len(_sink_b2._buffers) == 1)
 
 # ---------------------------------------------------------------- personas: voice
 print("== personas voice (greet + ack) ==")
@@ -2406,15 +2431,79 @@ _asyncio.run(_vcs_z._execute_transition(7))
 check("execute wrapper skips version 0",
       _sess_z.execute_calls == [] and _vcs_z.dave_protocol_version == 0)
 
+# Handshake patch counts its prepare/execute calls (for /health).
+_hs_before = dict(VC._HANDSHAKE_STATS)
+_sess_hc = _FakeDaveSession(ready=False, epoch=2)
+_ws_hc, _sent_hc = _fake_ws(_sess_hc, dave=1)
+_asyncio.run(_ws_hc.send_transition_ready(11))
+_vcs_hc = _fake_vcs(_FakeDaveSession(ready=False, epoch=2), {11: 1})
+_asyncio.run(_vcs_hc._execute_transition(11))
+check("handshake patch counts prepare/execute calls",
+      VC._HANDSHAKE_STATS["dave_prepare_calls"]
+      == _hs_before["dave_prepare_calls"] + 1
+      and VC._HANDSHAKE_STATS["dave_prepare_ok"]
+      == _hs_before["dave_prepare_ok"] + 1
+      and VC._HANDSHAKE_STATS["dave_execute_calls"]
+      == _hs_before["dave_execute_calls"] + 1
+      and VC._HANDSHAKE_STATS["dave_execute_ok"]
+      == _hs_before["dave_execute_ok"] + 1)
+
+# Voice-WS observer: counts DAVE ops, catches binary MLS errors.
+class _FakeObsWS:
+    def __init__(self):
+        self.hook_calls = []
+
+        async def _orig_hook(ws, msg):
+            self.hook_calls.append(msg)
+
+        self._hook = _orig_hook
+        self.rbm_calls = []
+
+    async def received_binary_message(self, msg):
+        self.rbm_calls.append(msg)
+        if len(msg) > 2 and msg[2] == 27:
+            raise ValueError("NoGroup")
+
+
+_obs_mgr = VC.VoiceChat(_fbot)
+_obs_ws = _FakeObsWS()
+
+
+class _FakeObsVC:
+    def __init__(self, ws):
+        self.ws = ws
+
+
+_obs_vc = _FakeObsVC(_obs_ws)
+check("ws observer installs on a voice client",
+      _obs_mgr._install_dave_ws_observer(_guild, _obs_vc) is True)
+_asyncio.run(_obs_ws._hook(_obs_ws, {"op": 24, "d": {"epoch": 1}}))
+_asyncio.run(_obs_ws._hook(_obs_ws, {"op": 21, "d": {}}))
+_asyncio.run(_obs_ws.received_binary_message(b"\x00\x00\x1b\x00"))
+_asyncio.run(_obs_ws.received_binary_message(b"\x00\x00\x1e\x00"))
+check("ws observer counts DAVE ops and survives a NoGroup raise",
+      _obs_mgr._counters["dave_ws_prepare_epoch"] == 1
+      and _obs_mgr._counters["dave_ws_prepare_transition"] == 1
+      and _obs_mgr._counters["dave_ws_mls_proposals"] == 1
+      and _obs_mgr._counters["dave_ws_mls_proposals_error"] == 1
+      and _obs_mgr._counters["dave_ws_mls_welcome"] == 1
+      and "NoGroup" in _obs_mgr._counters["dave_ws_last_error"]
+      and 111 in _obs_mgr._dave_reinit_needed
+      and _obs_ws.hook_calls == [{"op": 24, "d": {"epoch": 1}},
+                                  {"op": 21, "d": {}}])
+check("ws observer installs once (idempotent)",
+      _obs_mgr._install_dave_ws_observer(_guild, _obs_vc) is True
+      and _obs_mgr._counters["dave_ws_prepare_epoch"] == 1)
+
 # Reconciler: pending transitions are prepared.
 _rec_mgr = VC.VoiceChat(_fbot)
 _sess_p = _FakeDaveSession(ready=False, epoch=5)
 _rec_mgr._vcs[111] = _FakeVC2(
     _ch, conn=_FakeDaveConn(dave=1, session=_sess_p, pending={3: 1, 9: 1}))
-_rec_mgr._reconcile_dave_session(_guild)
+_asyncio.run(_rec_mgr._reconcile_dave_session(_guild))
 check("reconciler prepares pending transitions",
       _sess_p.prepare_calls == [(3, 1), (9, 1)])
-_rec_mgr._reconcile_dave_session(_guild)
+_asyncio.run(_rec_mgr._reconcile_dave_session(_guild))
 check("reconciler rate-limited to once per 30s",
       _sess_p.prepare_calls == [(3, 1), (9, 1)])
 
@@ -2423,28 +2512,63 @@ _rec_mgr2 = VC.VoiceChat(_fbot)
 _sess_lr = _FakeDaveSession(ready=False, epoch=5)
 _rec_mgr2._vcs[111] = _FakeVC2(
     _ch, conn=_FakeDaveConn(dave=1, session=_sess_lr, pending={}))
-_rec_mgr2._reconcile_dave_session(_guild)
+_asyncio.run(_rec_mgr2._reconcile_dave_session(_guild))
 check("reconciler last-resort prepare(0) when group established",
       _sess_lr.prepare_calls == [(0, 1)])
 
-# Reconciler: nothing pending + no group -> nothing to do.
+# Reconciler: nothing pending + no group -> re-init (fresh key package)
+# — the only client-side kick for a handshake that never completes.
+# Only after 60s connected, rate-limited to once per 60s, never for a
+# ready session; a NoGroup flag from the WS observer also triggers it.
+class _FakeReinitConn(_FakeDaveConn):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.reinit_calls = 0
+
+    async def reinit_dave_session(self):
+        self.reinit_calls += 1
+
+
 _rec_mgr3 = VC.VoiceChat(_fbot)
 _sess_ng = _FakeDaveSession(ready=False, epoch=None)
-_rec_mgr3._vcs[111] = _FakeVC2(
-    _ch, conn=_FakeDaveConn(dave=1, session=_sess_ng, pending={}))
-_rec_mgr3._reconcile_dave_session(_guild)
-check("reconciler does nothing with no pending and no group",
-      _sess_ng.prepare_calls == [])
+_conn_ng = _FakeReinitConn(dave=1, session=_sess_ng, pending={})
+_rec_mgr3._vcs[111] = _FakeVC2(_ch, conn=_conn_ng)
+_rec_mgr3._connected_since[111] = time.time()  # just connected
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("reconciler waits 60s before re-init of a groupless session",
+      _conn_ng.reinit_calls == 0 and _sess_ng.prepare_calls == [])
+_rec_mgr3._connected_since[111] = time.time() - 120
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("reconciler re-inits a stuck groupless session after 60s",
+      _conn_ng.reinit_calls == 1
+      and _rec_mgr3._counters["dave_reinit_calls"] == 1
+      and _rec_mgr3._counters["dave_reinit_ok"] == 1)
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("re-init is rate-limited to once per 60s",
+      _conn_ng.reinit_calls == 1)
+_rec_mgr3._dave_reinit_needed[111] = time.time()
+_rec_mgr3._last_dave_reinit[111] = time.time() - 120
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("NoGroup flag triggers the re-init",
+      _conn_ng.reinit_calls == 2)
+_sess_rdy2 = _FakeDaveSession(ready=True, epoch=5)
+_conn_rdy = _FakeReinitConn(dave=1, session=_sess_rdy2, pending={})
+_rec_mgr3._vcs[111] = _FakeVC2(_ch, conn=_conn_rdy)
+_rec_mgr3._connected_since[111] = time.time() - 120
+_rec_mgr3._last_dave_reinit.pop(111, None)
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("reconciler never re-inits a ready session",
+      _conn_rdy.reinit_calls == 0)
 
 # Reconciler: ready session / version 0 -> nothing to do, never raises.
 _sess_rdy = _FakeDaveSession(ready=True, epoch=5)
 _rec_mgr3._vcs[111] = _FakeVC2(
     _ch, conn=_FakeDaveConn(dave=1, session=_sess_rdy, pending={3: 1}))
-_rec_mgr3._reconcile_dave_session(_guild)
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
 _sess_v0r = _FakeDaveSession(ready=False, epoch=5)
 _rec_mgr3._vcs[111] = _FakeVC2(
     _ch, conn=_FakeDaveConn(dave=0, session=_sess_v0r, pending={3: 1}))
-_rec_mgr3._reconcile_dave_session(_guild)
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
 check("reconciler skips a ready session and version 0",
       _sess_rdy.prepare_calls == [] and _sess_v0r.prepare_calls == [])
 
@@ -2578,7 +2702,7 @@ _rec_rf = _rf_mgr_for(_FakeDaveSession(
     ready=True, epoch=1, group_ids=[1111, 999, 555],
     no_decryptor_for={555}))
 _sess_rr = _rec_rf._vcs[111]._connection.dave_session
-_rec_rf._reconcile_dave_session(_guild)
+_asyncio.run(_rec_rf._reconcile_dave_session(_guild))
 check("reconciler refreshes ratchets for a ready session with a stale decryptor",
       _sess_rr.prepare_calls == [(0, 1)])
 
@@ -2713,14 +2837,14 @@ check("force refresh rebuilds the map with no missing members",
 _rec_ff = _rf_mgr_for(_FakeDaveSession(
     ready=True, epoch=36, group_ids=[1111, 999, 555]))
 _rec_ff._ratchet_refresh_needed[111] = time.time()
-_rec_ff._reconcile_dave_session(_guild)
+_asyncio.run(_rec_ff._reconcile_dave_session(_guild))
 _sess_rec_ff = _rec_ff._vcs[111]._connection.dave_session
 check("reconciler force-refreshes a decrypt-failure-flagged guild",
       _sess_rec_ff.prepare_calls == [(0, 1)]
       and 111 not in _rec_ff._ratchet_refresh_needed)
 _rec_nf = _rf_mgr_for(_FakeDaveSession(
     ready=True, epoch=36, group_ids=[1111, 999, 555]))
-_rec_nf._reconcile_dave_session(_guild)
+_asyncio.run(_rec_nf._reconcile_dave_session(_guild))
 check("reconciler does nothing for an unflagged ready guild",
       _rec_nf._vcs[111]._connection.dave_session.prepare_calls == [])
 
@@ -3239,6 +3363,7 @@ _agg = VH.aggregate_agent_status()
 _exp_fields = {"token_present", "bot_online", "voice_connected",
                "voice_channel", "listening", "audio_frames_received",
                "dave_decrypt_ok", "dave_decrypt_fail", "turns_finalized",
+               "dave_session_ready", "dave_epoch", "dave_session_status",
                "last_error", "guilds"}
 check("aggregate_agent_status shape for missing managers",
       set(_agg) == {"research", "script", "voice", "visual", "editor", "dm"}
@@ -3412,6 +3537,40 @@ _res3 = _asyncio.run(VH.run_crosstest(_guild_ct, max_wait=0.1,
 check("crosstest never raises with no managers",
       _res3 == {"heard": False, "replied": False, "frames": 0,
                 "dave_ok": 0, "dave_fail": 0})
+
+
+class _FakeDaveOkTarget(_FakeTargetMgr):
+    """Target whose dave_decrypt_ok rises but frames/turns do not."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._dave_ok = 0
+
+    def status(self):
+        s = super().status()
+        s["dave_decrypt_ok"] = self._dave_ok
+        return s
+
+
+_target3 = _FakeDaveOkTarget("research", uid=201)
+_voice3 = _FakeMgr("voice", uid=202)
+
+
+async def _voice_play_dave(guild, text, voice, agent_key=None):
+    _voice3.played.append((text, voice, agent_key))
+    _target3._dave_ok += 7  # decrypt rose; frames/turns did NOT
+    return True
+
+
+_voice3.play_text = _voice_play_dave
+VH._LOCAL_MANAGERS.clear()
+VH.register_local_manager("research", _target3)
+VH.register_local_manager("voice", _voice3)
+_res4 = _asyncio.run(VH.run_crosstest(_guild_ct, max_wait=2.0,
+                                      poll_interval=0.01))
+check("crosstest counts dave_decrypt_ok rise as heard",
+      _res4["heard"] is True and _res4["dave_ok"] == 7)
+VH._LOCAL_MANAGERS.clear()
 
 # ---------------------------------------------------------------- !crosstest owner-only + !voice section
 
