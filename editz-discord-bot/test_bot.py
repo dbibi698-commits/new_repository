@@ -1113,6 +1113,322 @@ VC.VoiceChat.force_relisten = _orig_relisten
 check("speaking WITH frames arriving -> no alert, no relisten",
       _relisten2 == [] and _post2 == [])
 
+# ---------------------------------------------------------------- voice receive fix (full reconnect + proof)
+print("== voice receive fix ==")
+# Root cause found 2026-12-04: the bot was "connected, listening" yet
+# received ZERO frames. The old watchdog only re-attached the sink onto
+# the SAME connection — but (a) a PacketRouter opus-decode error kills
+# the reader, (b) a cleanup=True disconnect kills the SocketReader
+# THREAD forever (register()/resume() cannot restart it), and (c) the
+# library's UDP keepalive sleeps 5000 SECONDS, so the NAT mapping
+# expires. Only a full reconnect rebuilds WS + socket + reader +
+# secret key. These tests prove the new recovery paths + proof.
+
+
+class _FakeState:
+    def __init__(self, name="connected"):
+        self.name = name
+
+
+class _FakeThread:
+    def __init__(self, alive=True):
+        self._alive = alive
+
+    def is_alive(self):
+        return self._alive
+
+
+class _FakeSocket:
+    def __init__(self):
+        self.sent = []
+
+    def sendto(self, data, addr):
+        self.sent.append((data, addr))
+
+
+class _FakeConn:
+    def __init__(self, reader_alive=True, dave=0, mode="xsalsa20_poly1305"):
+        self._socket_reader = _FakeThread(reader_alive)
+        self.dave_protocol_version = dave
+        self.mode = mode
+        self.state = _FakeState("connected")
+        self.socket = _FakeSocket()
+        self.endpoint_ip = "1.2.3.4"
+        self.voice_port = 50000
+        self.listeners = []
+
+    def add_socket_listener(self, cb):
+        self.listeners.append(cb)
+
+    def remove_socket_listener(self, cb):
+        if cb in self.listeners:
+            self.listeners.remove(cb)
+
+
+class _FakeReader:
+    def __init__(self, active=True, error=None):
+        self.active = active
+        self.error = error
+
+
+class _FakeVC2:
+    """Fake VoiceRecvClient with a fake connection (watchdog tests)."""
+    def __init__(self, channel, conn=None, listening=True, connected=True,
+                 latency=0.05, reader=None, plays=True):
+        self.channel = channel
+        self._connection = conn if conn is not None else _FakeConn()
+        self._listening = listening
+        self._connected = connected
+        self.latency = latency
+        self._reader = reader
+        self._plays = plays
+        self.listen_calls = 0
+        self.disconnect_calls = 0
+        self._play_started = None
+
+    def is_connected(self):
+        return self._connected
+
+    def is_listening(self):
+        return self._listening
+
+    def stop_listening(self):
+        self._listening = False
+
+    def listen(self, sink):
+        self._listening = True
+        self.listen_calls += 1
+
+    async def disconnect(self, force=False):
+        self.disconnect_calls += 1
+        self._connected = False
+
+    def play(self, source):
+        if self._plays:
+            self._play_started = time.time()
+
+    def is_playing(self):
+        if self._play_started is None:
+            return False
+        return time.time() - self._play_started < 0.3
+
+
+def _mock_ensure(mgr):
+    calls = []
+
+    async def _fake_ensure(guild):
+        calls.append(guild.id)
+        return None
+
+    mgr.ensure_connected = _fake_ensure
+    return calls
+
+
+def _mock_post(mgr):
+    posts = []
+
+    async def _fake_post2(guild, text):
+        posts.append(text)
+
+    mgr._post_voice_error = _fake_post2
+    return posts
+
+
+# Socket-reader thread dead -> full reconnect (sink re-attach cannot fix it).
+_conn_dead = _FakeConn(reader_alive=False)
+_vc_dead = _FakeVC2(_ch, conn=_conn_dead)
+_mgr_dead = VC.VoiceChat(_fbot)
+_mgr_dead._vcs[111] = _vc_dead
+_ensure_dead = _mock_ensure(_mgr_dead)
+_mock_post(_mgr_dead)
+_asyncio.run(_mgr_dead._watchdog_check(_guild))
+check("watchdog: dead socket-reader thread -> full reconnect",
+      _mgr_dead._counters["full_reconnects"] == 1
+      and _ensure_dead == [111] and _vc_dead.disconnect_calls == 1
+      and 111 not in _mgr_dead._vcs)
+
+# Reader died with an error (opus decode of garbage data) -> full reconnect.
+_conn_err = _FakeConn(reader_alive=True)
+_vc_err = _FakeVC2(_ch, conn=_conn_err,
+                   reader=_FakeReader(active=False,
+                                      error=ValueError("bad opus packet")))
+_mgr_err = VC.VoiceChat(_fbot)
+_mgr_err._vcs[111] = _vc_err
+_ensure_err = _mock_ensure(_mgr_err)
+_mock_post(_mgr_err)
+_asyncio.run(_mgr_err._watchdog_check(_guild))
+check("watchdog: reader died with an error -> full reconnect",
+      _mgr_err._counters["full_reconnects"] == 1
+      and _ensure_err == [111])
+
+# Voice-WS heartbeat dead (latency inf) for over a minute -> full reconnect.
+_vc_ws = _FakeVC2(_ch, latency=float("inf"))
+_mgr_ws = VC.VoiceChat(_fbot)
+_mgr_ws._vcs[111] = _vc_ws
+_mgr_ws._connected_since[111] = time.time() - 120
+_ensure_ws = _mock_ensure(_mgr_ws)
+_mock_post(_mgr_ws)
+_asyncio.run(_mgr_ws._watchdog_check(_guild))
+check("watchdog: dead voice-WS heartbeat -> full reconnect",
+      _mgr_ws._counters["full_reconnects"] == 1 and _ensure_ws == [111])
+
+# Not listening: first death -> one sink re-attach, second -> full reconnect.
+_vc_deaf = _FakeVC2(_ch, listening=False)
+_mgr_deaf = VC.VoiceChat(_fbot)
+_mgr_deaf._vcs[111] = _vc_deaf
+_ensure_deaf = _mock_ensure(_mgr_deaf)
+_mock_post(_mgr_deaf)
+_asyncio.run(_mgr_deaf._watchdog_check(_guild))
+check("watchdog: not listening (first death) -> sink re-attach only",
+      _vc_deaf.listen_calls == 1
+      and _mgr_deaf._counters["full_reconnects"] == 0
+      and _mgr_deaf._counters["sink_reattaches"] == 1)
+_vc_deaf._listening = False
+_asyncio.run(_mgr_deaf._watchdog_check(_guild))
+check("watchdog: sink keeps dying -> full reconnect",
+      _mgr_deaf._counters["full_reconnects"] == 1
+      and _ensure_deaf == [111])
+
+# Full reconnect is rate-limited (one per guild per 60s).
+_mgr_cd = VC.VoiceChat(_fbot)
+_mgr_cd._vcs[111] = _FakeVC2(_ch)
+_mock_ensure(_mgr_cd)
+_mock_post(_mgr_cd)
+_r1 = _asyncio.run(_mgr_cd._full_reconnect(_guild, "test"))
+_r2 = _asyncio.run(_mgr_cd._full_reconnect(_guild, "test again"))
+check("full reconnect is rate-limited (one per 60s)",
+      _r1 is True and _r2 is False
+      and _mgr_cd._counters["full_reconnects"] == 1)
+
+# UDP probe counts raw datagrams, independent of the sink.
+_conn_probe = _FakeConn()
+_vc_probe = _FakeVC2(_ch, conn=_conn_probe)
+_mgr_probe = VC.VoiceChat(_fbot)
+_mgr_probe._attach_udp_probe(_guild, _vc_probe)
+check("udp probe registers on the connection",
+      len(_conn_probe.listeners) == 1)
+_cb = _conn_probe.listeners[0]
+_cb(b"\x00" * 12)
+_cb(b"\x00" * 100)
+check("udp probe counts raw datagrams (independent of the sink)",
+      _mgr_probe._counters["udp_packets_seen"] == 2
+      and _mgr_probe._counters["udp_last_seen_at"] > 0)
+_mgr_probe._detach_udp_probe(111)
+check("udp probe detaches cleanly",
+      _conn_probe.listeners == [])
+
+# Our UDP keepalive sends a packet every tick (the library's sleeps 5000s).
+_conn_ka = _FakeConn()
+_vc_ka = _FakeVC2(_ch, conn=_conn_ka)
+_mgr_ka = VC.VoiceChat(_fbot)
+_mgr_ka._vcs[111] = _vc_ka
+_asyncio.run(_mgr_ka._udp_keepalive_tick())
+_asyncio.run(_mgr_ka._udp_keepalive_tick())
+check("udp keepalive sends a packet every tick",
+      len(_conn_ka.socket.sent) == 2
+      and all(len(d) == 8 and a == ("1.2.3.4", 50000)
+              for d, a in _conn_ka.socket.sent)
+      and _conn_ka.socket.sent[0][0] != _conn_ka.socket.sent[1][0])
+
+# Real playback proof: a player that dies instantly is a FAILURE.
+_mgr_pb = VC.VoiceChat(_fbot)
+_vc_pb = _FakeVC2(_ch, plays=False)
+_mgr_pb._vcs[111] = _vc_pb
+_pb_ok = _asyncio.run(_mgr_pb._play_audio(_guild, b"not-audio"))
+check("playback that dies instantly returns False (not a fake ok)",
+      _pb_ok is False
+      and "playback died instantly" in _mgr_pb._counters["last_voice_error"])
+# A player that actually runs -> True.
+_mgr_pb2 = VC.VoiceChat(_fbot)
+_vc_pb2 = _FakeVC2(_ch, plays=True)
+_mgr_pb2._vcs[111] = _vc_pb2
+_pb_ok2 = _asyncio.run(_mgr_pb2._play_audio(_guild, VC._tone_wav()))
+check("playback that really runs returns True",
+      _pb_ok2 is True)
+
+# Speaking events from the gateway are counted (proof the WS delivers them).
+_mgr_sp = VC.VoiceChat(_fbot)
+_mgr_sp.note_speaking_event(111, 999)
+check("note_speaking_event bumps the gateway counter",
+      _mgr_sp._counters["speaking_events_seen"] == 1)
+
+# Status exposes DAVE version + connection truth.
+_conn_dave = _FakeConn(dave=1)
+_vc_dave = _FakeVC2(_ch, conn=_conn_dave)
+_mgr_dave = VC.VoiceChat(_fbot)
+_mgr_dave._vcs[111] = _vc_dave
+_st = _mgr_dave.status()
+check("status exposes DAVE version + conn truth",
+      _st["dave_protocol_version"] == 1
+      and _st["conn_state"] == "connected"
+      and _st["socket_reader_alive"] is True
+      and _st["voice_ws_latency"] == 0.05
+      and _st["voice_connected"] is True)
+check("status carries all new receive-proof fields",
+      all(k in _st for k in ("udp_packets_seen", "udp_last_seen_at",
+                             "speaking_events_seen", "sink_attaches",
+                             "sink_reattaches", "full_reconnects",
+                             "reader_error", "last_frame_at",
+                             "conn_state", "socket_reader_alive",
+                             "voice_ws_latency", "dave_protocol_version",
+                             "voice_mode", "reader_active")))
+check("module status() (no manager) carries the new fields too",
+      all(k in VC.status() for k in ("udp_packets_seen",
+                                      "speaking_events_seen",
+                                      "full_reconnects", "reader_error",
+                                      "dave_protocol_version")))
+
+# Two VoiceChat managers are independent (per-client design: the same
+# code runs unchanged for one bot or for six agent bots).
+_mgr_a = VC.VoiceChat(_fbot)
+_mgr_b = VC.VoiceChat(_fbot)
+_sink_a = VC.ListenSink()
+_sink_a._on_audio(_FakeUser(111), _FakeData(_frame))
+_mgr_a._sinks[111] = _sink_a
+check("two VoiceChat managers are independent (per-client state)",
+      _mgr_a._frames_total() == 1 and _mgr_b._frames_total() == 0
+      and _mgr_b._counters["audio_frames_received"] == 0
+      and 111 not in _mgr_b._sinks)
+
+# force_relisten bumps the re-attach counter.
+_rel_mgr2 = VC.VoiceChat(_fbot)
+_rel_mgr2._vcs[111] = _fvc
+check("force_relisten bumps the re-attach counter",
+      _rel_mgr2.force_relisten(_guild) is True
+      and _rel_mgr2._counters["sink_reattaches"] == 1)
+
+# Repeated silent-speaking escalates to a full reconnect.
+_esc_mgr = VC.VoiceChat(_fbot)
+_esc_mgr._vcs[111] = _FakeVC2(_ch)
+_esc_ensure = _mock_ensure(_esc_mgr)
+_mock_post(_esc_mgr)
+_esc_relisten = []
+_esc_mgr.force_relisten = lambda guild, vc=None: (
+    _esc_relisten.append(guild.id) or True)
+_asyncio.sleep = _instant_sleep
+_esc_mgr.note_speaking(111, 999)
+_asyncio.run(_esc_mgr._check_speaking_frames(111, 999, 0))
+_esc_mgr.note_speaking(111, 999)
+_asyncio.run(_esc_mgr._check_speaking_frames(111, 999, 0))
+_asyncio.sleep = _orig_sleep
+check("second silent-speaking escalates to full reconnect",
+      _esc_relisten == [111]
+      and _esc_mgr._counters["full_reconnects"] == 1
+      and _esc_ensure == [111])
+
+# Self-test tone is a real 0.5s 48kHz stereo wav; silent helper kept.
+_tone = VC._tone_wav(0.5)
+_twf = _wave.open(_io.BytesIO(_tone), "rb")
+check("tone wav is 0.5s 48kHz stereo (self-test beep)",
+      _twf.getnchannels() == 2 and _twf.getframerate() == 48000
+      and abs(_twf.getnframes() / 48000 - 0.5) < 0.01)
+check("silent wav helper still exists",
+      len(VC._silent_wav(0.5)) > 0)
+
+# !voice command exists (in-chat diagnostics).
+check("!voice command exists (in-chat diagnostics)",
+      "voice" in {c.name for c in B.bot.commands})
+
 # ---------------------------------------------------------------- agent keys count
 print("== agent keys count ==")
 for _k in list(G.AGENT_KEY_ENV.values()):

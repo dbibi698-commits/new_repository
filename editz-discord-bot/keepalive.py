@@ -41,7 +41,18 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "understand_ok": 0, "understand_failed": 0,
            "tts_ok": 0, "tts_failed": 0, "replies_spoken": 0,
            "receive_silent_speaking": 0,
-           "last_voice_error": "", "last_voice_error_at": ""}
+           "last_voice_error": "", "last_voice_error_at": "",
+           # Receive-path proof (full-reconnect fix): raw UDP at the
+           # socket, speaking events from the voice gateway, sink and
+           # reconnect counts, and per-client connection truth.
+           "udp_packets_seen": 0, "udp_last_seen_at": 0.0,
+           "speaking_events_seen": 0,
+           "sink_attaches": 0, "sink_reattaches": 0,
+           "full_reconnects": 0, "reader_error": "",
+           "last_frame_at": 0.0,
+           "conn_state": None, "socket_reader_alive": None,
+           "voice_ws_latency": None, "dave_protocol_version": 0,
+           "voice_mode": None, "reader_active": None}
 _status_lock = threading.Lock()
 
 # Public files for Instagram uploads: Instagram's API only accepts a

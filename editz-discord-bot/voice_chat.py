@@ -63,6 +63,17 @@ WATCHDOG_SECONDS = 30                # rejoin check interval
 REJOIN_DELAY_SECONDS = 5             # wait before rejoining after a kick
 MAX_QUEUE = 3                        # max voice turns waiting (drop extras)
 GREET_COOLDOWN_SECONDS = 600         # one spoken greeting per user per 10 min
+UDP_KEEPALIVE_SECONDS = 5            # our own UDP keepalive (see below)
+FULL_RECONNECT_COOLDOWN = 60         # at most one full reconnect per guild per 60s
+SINK_DEATH_WINDOW = 300              # sink deaths inside this window count together
+SINK_DEATH_LIMIT = 2                 # ... this many deaths -> full reconnect
+PLAYBACK_MIN_SECONDS = 0.2           # a real playback must run at least this long
+WS_LATENCY_DEAD_AFTER = 60           # voice-WS heartbeat dead this long -> reconnect
+# discord-ext-voice-recv's UDPKeepAlive sleeps `delay` SECONDS (5000!) between
+# keepalives, so after its first packet it is silent for ~83 minutes. Discord
+# voice servers need a UDP keepalive every ~5s or the NAT/session mapping
+# expires and inbound RTP simply stops arriving. We send our own keepalive
+# (same 8-byte counter packet format) every UDP_KEEPALIVE_SECONDS.
 
 _AGENT_LINES = [f"{a.name} — {a.role}" for a in AGENTS]
 _VOICE_SHORT = (
@@ -110,6 +121,14 @@ _ZERO_COUNTERS = {
     "tts_ok": 0, "tts_failed": 0, "replies_spoken": 0,
     "receive_silent_speaking": 0, "last_voice_error": "",
     "last_voice_error_at": "",
+    # Receive-path proof (added with the full-reconnect fix): raw UDP
+    # datagrams at the socket (layer 0, independent of the reader /
+    # decrypt / decode), speaking events from the voice gateway,
+    # sink attach/re-attach counts, and full-reconnect count.
+    "udp_packets_seen": 0, "udp_last_seen_at": 0.0,
+    "speaking_events_seen": 0,
+    "sink_attaches": 0, "sink_reattaches": 0, "full_reconnects": 0,
+    "reader_error": "", "last_frame_at": 0.0,
 }
 
 # What "do the REAL work" means per agent: the concrete work product
@@ -285,6 +304,52 @@ def _silent_wav(seconds=0.5):
     return buf.getvalue()
 
 
+def _tone_wav(seconds=0.5, freq=660.0, amplitude=6000):
+    """Short quiet sine tone, 48kHz stereo WAV (for the voice self-test).
+
+    The old self-test played SILENCE, which proves nothing — a dead
+    player "plays" silence instantly and reports ok. A tone only counts
+    as played when the player actually runs for ~its duration (see
+    _play_audio), and a user in the channel hears a soft beep at
+    (re)connect — real proof the speaker path works.
+    """
+    import math
+    frames = int(48000 * seconds)
+    samples = array.array("h")
+    for i in range(frames):
+        v = int(amplitude * math.sin(2 * math.pi * freq * i / 48000))
+        samples.append(v)
+        samples.append(v)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(samples.tobytes())
+    return buf.getvalue()
+
+
+def _maybe_force_classic():
+    """FORCE_CLASSIC_VOICE=1: offer DAVE protocol version 0 (classic mode).
+
+    Off by default. Discord's DAVE (E2EE voice) encrypts RTP with MLS
+    keys, which discord-ext-voice-recv cannot decrypt — if the live
+    /health shows dave_protocol_version > 0, classic mode is the fix:
+    set the env var and redeploy. A server that REQUIRES DAVE would
+    fail the connect loudly (visible in /health), never silently.
+    """
+    if os.environ.get("FORCE_CLASSIC_VOICE", "0") != "1":
+        return False
+    try:
+        from discord.voice_state import VoiceConnectionState as _VCS
+        _VCS.max_dave_protocol_version = property(lambda self: 0)
+        print("[voice] FORCE_CLASSIC_VOICE=1 — offering DAVE version 0")
+        return True
+    except Exception as exc:
+        print(f"[voice] classic-mode switch failed: {exc}")
+        return False
+
+
 # ---------------------------------------------------------------- listen sink
 
 class ListenSink:
@@ -421,6 +486,20 @@ class VoiceChat:
         self._counter_lock = threading.Lock()
         self._speaking_at = {}  # (guild_id, user_id) -> (time, frames)
         self._silent_alert_at = {}  # (guild_id, user_id) -> timestamp
+        # --- receive-path recovery state (ALL per-manager / per-guild:
+        # this class never assumes one global voice client, so the same
+        # code runs unchanged for one bot or for six agent bots, each
+        # with its own VoiceChat instance and its own voice client).
+        self._udp_probes = {}   # guild_id -> (connection, callback)
+        self._udp_last_seen = {}  # guild_id -> epoch of last UDP datagram
+        self._speaking_last = {}  # guild_id -> epoch of last speaking event
+        self._sink_deaths = {}  # guild_id -> [epoch, ...] reader died
+        self._silent_speaking_log = {}  # guild_id -> [epoch, ...]
+        self._last_full_reconnect_at = {}  # guild_id -> epoch
+        self._last_full_reconnect_post_at = {}  # guild_id -> epoch
+        self._connected_since = {}  # guild_id -> epoch of last connect
+        self._udp_keepalive_counter = {}  # guild_id -> int
+        self._udp_keepalive_task = None
 
     # -- counters ----------------------------------------------------
     def _bump(self, name, amount=1):
@@ -444,6 +523,150 @@ class VoiceChat:
     def note_voice_event(self):
         """A voice-state event arrived (someone joined/left voice)."""
         self._bump("voice_state_events_seen")
+
+    def note_speaking_event(self, guild_id, user_id):
+        """A SPEAKING op arrived on the voice gateway (any state).
+
+        Counted separately from note_speaking(): this proves the voice
+        WEBSOCKET is delivering speaking events at all. If a user speaks
+        and this counter never moves, the voice gateway path is dead —
+        no sink re-attach can fix that, only a full reconnect.
+        """
+        try:
+            self._bump("speaking_events_seen")
+            self._speaking_last[guild_id] = time.time()
+        except Exception:
+            pass
+
+    # -- connection health snapshot ---------------------------------
+    def _conn_snapshot(self, vc):
+        """Ground truth about ONE voice client (never raises).
+
+        conn_state: the connection state machine (connected/disconnected)
+        socket_reader_alive: the UDP reader THREAD still running? After
+            any cleanup=True disconnect this thread is DEAD FOREVER for
+            that VoiceConnectionState — register()/resume() cannot
+            restart a finished thread, so a sink re-attach on such a
+            client reports listening=True while zero datagrams can ever
+            arrive. Only a brand-new VoiceClient fixes it.
+        voice_ws_latency: voice-websocket heartbeat latency (None = the
+            WS is gone / never heartbeated — SPEAKING ops cannot arrive)
+        dave_protocol_version: >0 means DAVE (E2EE) media, which the
+            classic decryptor cannot read (see _maybe_force_classic)
+        reader_error: the AudioReader/PacketRouter died with this error
+            (usually an opus-decode failure on garbage decrypted data)
+        """
+        snap = {"conn_state": None, "socket_reader_alive": None,
+                "voice_ws_latency": None, "dave_protocol_version": 0,
+                "voice_mode": None, "reader_error": "",
+                "reader_active": None}
+        try:
+            conn = getattr(vc, "_connection", None)
+            if conn is not None:
+                state = getattr(conn, "state", None)
+                snap["conn_state"] = (getattr(state, "name", None)
+                                      or str(state)) if state is not None \
+                    else None
+                reader_thread = getattr(conn, "_socket_reader", None)
+                if reader_thread is not None:
+                    try:
+                        snap["socket_reader_alive"] = bool(
+                            reader_thread.is_alive())
+                    except Exception:
+                        pass
+                snap["dave_protocol_version"] = int(
+                    getattr(conn, "dave_protocol_version", 0) or 0)
+                mode = getattr(conn, "mode", None)
+                if mode is not None and str(mode) != "MISSING":
+                    snap["voice_mode"] = str(mode)
+        except Exception:
+            pass
+        try:
+            lat = vc.latency
+            if lat is not None and lat != float("inf"):
+                snap["voice_ws_latency"] = round(float(lat), 3)
+        except Exception:
+            pass
+        try:
+            reader = getattr(vc, "_reader", None)
+            if reader is not None:
+                snap["reader_active"] = bool(getattr(reader, "active",
+                                                     False))
+                err = getattr(reader, "error", None)
+                if err is not None:
+                    snap["reader_error"] = str(err)[:200]
+        except Exception:
+            pass
+        return snap
+
+    # -- UDP probe (layer-0 proof) -----------------------------------
+    def _attach_udp_probe(self, guild, vc):
+        """Count raw UDP datagrams arriving at the voice socket.
+
+        Registered directly on the connection's SocketReader, so it is
+        independent of the AudioReader / decrypt / decode chain: if the
+        probe counts datagrams but frames stay 0, decrypt/decode is the
+        failure; if the probe counts 0, nothing reaches the bot at all
+        (dead socket / NAT mapping expired / zombie session).
+        """
+        try:
+            conn = getattr(vc, "_connection", None)
+            if conn is None:
+                return
+            self._detach_udp_probe(guild.id)
+
+            def _cb(data, _gid=guild.id):
+                try:
+                    with self._counter_lock:
+                        self._counters["udp_packets_seen"] = \
+                            self._counters.get("udp_packets_seen", 0) + 1
+                        self._counters["udp_last_seen_at"] = time.time()
+                    self._udp_last_seen[_gid] = time.time()
+                except Exception:
+                    pass
+
+            conn.add_socket_listener(_cb)
+            self._udp_probes[guild.id] = (conn, _cb)
+        except Exception as exc:
+            print(f"[voice] udp probe attach failed: {exc}")
+
+    def _detach_udp_probe(self, guild_id):
+        """Remove this guild's UDP probe listener (never raises)."""
+        try:
+            entry = self._udp_probes.pop(guild_id, None)
+            if entry is None:
+                return
+            conn, cb = entry
+            try:
+                conn.remove_socket_listener(cb)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _udp_last_seen(self, guild_id):
+        return self._udp_last_seen.get(guild_id, 0.0)
+
+    # -- sink-death bookkeeping --------------------------------------
+    def _note_sink_death(self, guild_id):
+        """Remember that the listen sink died (for escalation)."""
+        try:
+            now = time.time()
+            log = self._sink_deaths.setdefault(guild_id, [])
+            log.append(now)
+            self._sink_deaths[guild_id] = [
+                t for t in log if now - t < SINK_DEATH_WINDOW]
+        except Exception:
+            pass
+
+    def _sink_deaths_recent(self, guild_id):
+        """Sink deaths inside the window (0 when none)."""
+        try:
+            now = time.time()
+            return len([t for t in self._sink_deaths.get(guild_id, [])
+                        if now - t < SINK_DEATH_WINDOW])
+        except Exception:
+            return 0
 
     def _frames_total(self):
         total = 0
@@ -484,6 +707,12 @@ class VoiceChat:
             counters = dict(self._counters)
         counters["listening"] = listening
         counters["audio_frames_received"] = self._frames_total()
+        # Last audio frame received (any user) — 0 means never.
+        try:
+            counters["last_frame_at"] = max(
+                [s.last_frame_at for s in self._sinks.values()] + [0.0])
+        except Exception:
+            counters["last_frame_at"] = 0.0
         for vc in self._vcs.values():
             try:
                 if vc.is_connected() and vc.channel is not None:
@@ -491,12 +720,24 @@ class VoiceChat:
                            "voice_channel": vc.channel.name}
                     out.update(caps)
                     out.update(counters)
+                    # Per-client connection truth (see _conn_snapshot):
+                    # state machine, UDP reader thread, WS heartbeat,
+                    # DAVE version, reader error. These are what prove
+                    # the LIVE path — the static flags cannot.
+                    try:
+                        out.update(self._conn_snapshot(vc))
+                    except Exception:
+                        pass
                     return out
             except Exception:
                 continue
         out = {"voice_connected": False, "voice_channel": None}
         out.update(caps)
         out.update(counters)
+        out.update({"conn_state": None, "socket_reader_alive": None,
+                    "voice_ws_latency": None, "dave_protocol_version": 0,
+                    "voice_mode": None, "reader_error": "",
+                    "reader_active": None})
         return out
 
     def _push_status(self):
@@ -513,6 +754,7 @@ class VoiceChat:
             print("[voice] voice disabled (VOICE_ENABLED=0)")
             return
         self._check_audio_libs()
+        _maybe_force_classic()
         for guild in list(self.bot.guilds):
             try:
                 await self.ensure_connected(guild)
@@ -526,6 +768,12 @@ class VoiceChat:
             self._watchdog_task = asyncio.create_task(self._watchdog())
         if self._ack_task is None:
             self._ack_task = asyncio.create_task(self._warm_ack_clips())
+        if self._udp_keepalive_task is None:
+            # Our own UDP keepalive (the library's sleeps ~83 min) —
+            # keeps the NAT/session mapping alive so inbound RTP keeps
+            # flowing. One task for this manager, per-client sends.
+            self._udp_keepalive_task = asyncio.create_task(
+                self._udp_keepalive_loop())
         # One silent self-test: proves the whole play path (ffmpeg spawn
         # -> opus encode -> send) without making any audible sound.
         try:
@@ -643,14 +891,16 @@ class VoiceChat:
 
     # -- self-test ---------------------------------------------------
     async def run_selftest(self, guild):
-        """Play 0.5s of SILENCE on the voice client.
+        """Play a short quiet TONE on the voice client.
 
         Proves ffmpeg spawns, opus encodes, and audio reaches Discord —
-        without any audible sound. Result lands in /health as
-        voice_selftest: ok / fail / not_run.
+        and, unlike the old silent self-test, proves the player actually
+        RAN: _play_audio now verifies the player was observed playing
+        for a real duration (a dead player "plays" silence instantly).
+        A user in the channel hears a soft beep at (re)connect.
         """
         try:
-            ok = await self._play_audio(guild, _silent_wav(), suffix=".wav")
+            ok = await self._play_audio(guild, _tone_wav(), suffix=".wav")
             self._selftest = "ok" if ok else "fail"
         except Exception as exc:
             print(f"[voice] self-test error: {exc}")
@@ -692,9 +942,12 @@ class VoiceChat:
             try:
                 if vc.is_connected():
                     self._ensure_listening(guild, vc)
+                    self._attach_udp_probe(guild, vc)
+                    self._connected_since.setdefault(guild.id, time.time())
                     return vc
             except Exception:
                 pass
+            self._detach_udp_probe(guild.id)
             self._vcs.pop(guild.id, None)
             self._sinks.pop(guild.id, None)
         channel = self.find_voice_channel(guild)
@@ -710,8 +963,18 @@ class VoiceChat:
                   f"in {guild.name}: {exc}")
             return None
         self._vcs[guild.id] = vc
+        self._connected_since[guild.id] = time.time()
         self._ensure_listening(guild, vc)
-        print(f"[voice] joined #{channel.name} in {guild.name} — listening")
+        self._attach_udp_probe(guild, vc)
+        try:
+            snap = self._conn_snapshot(vc)
+            print(f"[voice] joined #{channel.name} in {guild.name} — "
+                  f"listening (dave={snap['dave_protocol_version']} "
+                  f"mode={snap['voice_mode']} "
+                  f"ws_latency={snap['voice_ws_latency']})")
+        except Exception:
+            print(f"[voice] joined #{channel.name} in {guild.name} — "
+                  "listening")
         # Members already sitting in the channel never fire a join
         # event for us (e.g. bot restarted while the user was in
         # voice) — greet them now, in the background, never blocking.
@@ -730,6 +993,7 @@ class VoiceChat:
             sink = ListenSink()
             vc.listen(sink.sink)
             self._sinks[guild.id] = sink
+            self._bump("sink_attaches")
         except Exception as exc:
             print(f"[voice] listen failed in {guild.name}: {exc}")
 
@@ -756,6 +1020,8 @@ class VoiceChat:
                 ok = bool(vc.is_listening())
             except Exception:
                 ok = False
+            if ok:
+                self._bump("sink_reattaches")
             print(f"[voice] force relisten in {guild.name}: "
                   f"listening={ok}")
             return ok
@@ -882,17 +1148,33 @@ class VoiceChat:
             frames_now = self._frames_for_user(guild_id, user_id)
             if frames_now > frames_then:
                 return  # audio IS flowing — all good
+            # Log EVERY occurrence (for escalation) even when the text
+            # alert is suppressed by the cooldown below.
+            now = time.time()
+            log = self._silent_speaking_log.setdefault(guild_id, [])
+            log.append(now)
+            self._silent_speaking_log[guild_id] = [
+                t for t in log if now - t < 600]
             last_alert = self._silent_alert_at.get(key, 0)
-            if time.time() - last_alert < 300:
-                return  # already alerted recently
-            self._silent_alert_at[key] = time.time()
-            self._bump("receive_silent_speaking")
+            alert_due = now - last_alert >= 300
+            if alert_due:
+                self._silent_alert_at[key] = now
+                self._bump("receive_silent_speaking")
             self._set_error("speaking seen but zero audio frames")
             print(f"[voice] SILENT-SPEAKING: user {user_id} in guild "
-                  f"{guild_id} spoke but no frames arrived — "
-                  "re-attaching sink")
-            guild = self.bot.get_guild(guild_id)
-            if guild is not None:
+                  f"{guild_id} spoke but no frames arrived")
+            guild = self.bot.get_guild(guild_id) if self.bot else None
+            if guild is None:
+                return
+            # A sink re-attach fixes a dead reader. But if speaking
+            # keeps arriving with zero frames, the CONNECTION is the
+            # problem (zombie session / dead socket) — a second
+            # silent-speaking within 10 min escalates to a FULL
+            # reconnect instead of another useless re-attach.
+            if len(self._silent_speaking_log[guild_id]) >= 2:
+                await self._full_reconnect(
+                    guild, "speaking but zero frames (repeated)")
+            elif alert_due:
                 self.force_relisten(guild)
                 await self._post_voice_error(
                     guild,
@@ -909,6 +1191,7 @@ class VoiceChat:
         if after.channel is None and before.channel is not None:
             print(f"[voice] disconnected from #{before.channel.name} "
                   f"in {guild.name} — will rejoin")
+            self._detach_udp_probe(guild.id)
             self._vcs.pop(guild.id, None)
             self._sinks.pop(guild.id, None)
             self._push_status()
@@ -932,11 +1215,16 @@ class VoiceChat:
             print(f"[voice] rejoin failed in {guild.name}: {exc}")
 
     async def _watchdog(self):
-        """Every 30s: make sure we are still in General voice AND listening.
+        """Every 30s: make sure the bot is in General voice AND HEARING.
 
-        The old watchdog only checked is_connected() — a dead reader
-        thread leaves the bot "connected" but deaf forever. Now it also
-        checks is_listening() and re-attaches the sink when needed.
+        Tiered recovery (see _watchdog_check): a dead sink gets ONE
+        re-attach, but a dead SOCKET READER THREAD, a reader killed by a
+        packet error, a dead voice-WS heartbeat, or a sink that keeps
+        dying all mean the CONNECTION itself is bad — only a full
+        reconnect (brand-new VoiceClient: new WS, socket, reader thread,
+        secret key, DAVE session) can fix those. Re-attaching a sink
+        onto a zombie connection just loops forever, which is exactly
+        what the old watchdog did.
         """
         while True:
             await asyncio.sleep(WATCHDOG_SECONDS)
@@ -944,27 +1232,142 @@ class VoiceChat:
                 if not voice_enabled():
                     continue
                 for guild in list(self.bot.guilds):
-                    vc = self._vcs.get(guild.id)
-                    connected = False
                     try:
-                        connected = bool(vc and vc.is_connected())
-                    except Exception:
-                        connected = False
-                    if not connected:
-                        await self.ensure_connected(guild)
-                        continue
-                    try:
-                        listening = bool(vc.is_listening())
-                    except Exception:
-                        listening = False
-                    if not listening:
-                        print(f"[voice] watchdog: connected but NOT "
-                              f"listening in {guild.name} — re-attaching")
-                        self._set_error("watchdog: connected, not listening")
-                        self.force_relisten(guild, vc)
+                        await self._watchdog_check(guild)
+                    except Exception as exc:
+                        print(f"[voice] watchdog check error "
+                              f"in {guild.name}: {exc}")
                 self._push_status()
             except Exception as exc:
                 print(f"[voice] watchdog error: {exc}")
+
+    async def _watchdog_check(self, guild):
+        """One watchdog pass for one guild (also directly testable)."""
+        vc = self._vcs.get(guild.id)
+        connected = False
+        try:
+            connected = bool(vc and vc.is_connected())
+        except Exception:
+            connected = False
+        if not connected:
+            await self.ensure_connected(guild)
+            return
+        snap = self._conn_snapshot(vc)
+        # 1. UDP reader thread dead -> this client object can NEVER
+        # receive again (the thread cannot be restarted). Full reconnect.
+        if snap["socket_reader_alive"] is False:
+            self._note_sink_death(guild.id)
+            await self._full_reconnect(
+                guild, "UDP socket-reader thread dead")
+            return
+        # 2. Reader died with an error (usually opus decode of garbage
+        # decrypted data) -> re-attaching the same sink onto the same
+        # connection dies again on the next packet. Full reconnect.
+        if snap["reader_error"]:
+            self._note_sink_death(guild.id)
+            await self._full_reconnect(
+                guild, f"reader error: {snap['reader_error'][:80]}")
+            return
+        # 3. Connected but not listening -> one sink re-attach; if the
+        # sink keeps dying, the connection is the problem.
+        try:
+            listening = bool(vc.is_listening())
+        except Exception:
+            listening = False
+        if not listening:
+            self._note_sink_death(guild.id)
+            if self._sink_deaths_recent(guild.id) >= SINK_DEATH_LIMIT:
+                await self._full_reconnect(guild, "sink keeps dying")
+                return
+            print(f"[voice] watchdog: connected but NOT "
+                  f"listening in {guild.name} — re-attaching")
+            self._set_error("watchdog: connected, not listening")
+            self.force_relisten(guild, vc)
+            return
+        # 4. Voice-WS heartbeat dead (latency inf) for over a minute
+        # while "connected" -> the gateway path that carries SPEAKING
+        # events is gone. Full reconnect.
+        since = self._connected_since.get(guild.id, 0)
+        if (snap["voice_ws_latency"] is None and since
+                and time.time() - since > WS_LATENCY_DEAD_AFTER):
+            await self._full_reconnect(
+                guild, "voice websocket heartbeat dead")
+            return
+
+    async def _full_reconnect(self, guild, reason):
+        """Drop the voice client entirely and join fresh.
+
+        A sink re-attach keeps the same VoiceConnectionState (same WS,
+        UDP socket, reader thread, secret key, DAVE session). A full
+        reconnect throws all of that away: vc.disconnect() unregisters
+        the client from the guild cache, then ensure_connected() builds
+        a brand-new VoiceRecvClient with a fresh connection state,
+        socket reader thread, socket, websocket, secret key and DAVE
+        session. Rate-limited to one per guild per 60s so a broken
+        network cannot flap the bot in and out of voice.
+        Returns True when a reconnect was attempted.
+        """
+        now = time.time()
+        last = self._last_full_reconnect_at.get(guild.id, 0)
+        if now - last < FULL_RECONNECT_COOLDOWN:
+            return False
+        self._last_full_reconnect_at[guild.id] = now
+        self._bump("full_reconnects")
+        print(f"[voice] FULL reconnect in {guild.name}: {reason}")
+        self._set_error(f"full reconnect: {reason}")
+        vc = self._vcs.pop(guild.id, None)
+        self._sinks.pop(guild.id, None)
+        self._detach_udp_probe(guild.id)
+        if vc is not None:
+            try:
+                res = vc.disconnect(force=True)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                print(f"[voice] full-reconnect disconnect failed: {exc}")
+        await self.ensure_connected(guild)
+        # Fail-loud, once per minute at most: the user must know the
+        # bot rebuilt its voice connection (and why).
+        try:
+            last_post = self._last_full_reconnect_post_at.get(guild.id, 0)
+            if now - last_post >= 60:
+                self._last_full_reconnect_post_at[guild.id] = now
+                await self._post_voice_error(
+                    guild, "🔄 Voice connection-ta notun kore lagalam — "
+                    "abar bolo, ami shunchi.")
+        except Exception:
+            pass
+        return True
+
+    # -- UDP keepalive (ours, the library's is broken) ---------------
+    async def _udp_keepalive_loop(self):
+        """Send a UDP keepalive to each voice server every 5s."""
+        while True:
+            await asyncio.sleep(UDP_KEEPALIVE_SECONDS)
+            try:
+                await self._udp_keepalive_tick()
+            except Exception as exc:
+                print(f"[voice] udp keepalive error: {exc}")
+
+    async def _udp_keepalive_tick(self):
+        """One keepalive round (also directly testable)."""
+        for guild_id, vc in list(self._vcs.items()):
+            try:
+                if not vc.is_connected():
+                    continue
+                conn = getattr(vc, "_connection", None)
+                if conn is None:
+                    continue
+                sock = getattr(conn, "socket", None)
+                ip = getattr(conn, "endpoint_ip", None)
+                port = getattr(conn, "voice_port", None)
+                if sock is None or not ip or not port:
+                    continue
+                counter = self._udp_keepalive_counter.get(guild_id, 0) + 1
+                self._udp_keepalive_counter[guild_id] = counter
+                sock.sendto(counter.to_bytes(8, "big"), (ip, port))
+            except Exception:
+                continue
 
     # -- listen loop -------------------------------------------------
     async def _finalize_loop(self):
@@ -1316,9 +1719,35 @@ class VoiceChat:
                     tmp_path = tmp.name
                 source = discord.FFmpegPCMAudio(
                     tmp_path, executable=self._ffmpeg_path)
+                # REAL playback proof: vc.play() only queues the player.
+                # If the player thread dies instantly (dead UDP socket,
+                # ffmpeg failure) is_playing() is False right away and
+                # the old code returned True without sending a single
+                # packet — that is why replies_spoken/selftest said ok
+                # while the user heard nothing. Require the player to be
+                # OBSERVED playing, and a minimum elapsed time.
+                started = time.monotonic()
                 vc.play(source)
-                while vc.is_playing():
-                    await asyncio.sleep(0.3)
+                played = False
+                while True:
+                    await asyncio.sleep(0.05)
+                    try:
+                        playing = bool(vc.is_playing())
+                    except Exception:
+                        playing = False
+                    if playing:
+                        played = True
+                    elif played:
+                        break  # finished after having played
+                    elif time.monotonic() - started > 0.5:
+                        break  # never started within 0.5s
+                elapsed = time.monotonic() - started
+                if not played or elapsed < PLAYBACK_MIN_SECONDS:
+                    print(f"[voice] playback died instantly "
+                          f"(played={played} elapsed={elapsed:.2f}s)")
+                    self._set_error(
+                        "playback died instantly (no audio sent)")
+                    return False
                 self._deaf_until = time.time() + DEAF_SECONDS
                 for sink in list(self._sinks.values()):
                     sink.clear()
@@ -1397,5 +1826,8 @@ def status():
                "voice_selftest": "not_run"}
         out.update(_caps())
         out.update(_ZERO_COUNTERS)
+        out.update({"conn_state": None, "socket_reader_alive": None,
+                    "voice_ws_latency": None, "dave_protocol_version": 0,
+                    "voice_mode": None, "reader_active": None})
         return out
     return _manager.status()

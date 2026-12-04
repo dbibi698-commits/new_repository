@@ -383,6 +383,13 @@ async def on_voice_member_speaking_state(member, ssrc, state):
     try:
         if member is None or member.bot or member.id == bot.user.id:
             return
+        manager = voice_chat.get_manager(bot)
+        if manager is not None:
+            # Count EVERY speaking event (start or stop): this proves
+            # the voice gateway delivers SPEAKING ops at all. If a user
+            # speaks and this counter never moves, the voice gateway
+            # path is dead — only a full reconnect can fix it.
+            manager.note_speaking_event(member.guild.id, member.id)
         # state is a SpeakingState bitmask: voice=1 (mic), soundshare=2.
         val = getattr(state, "value", state)
         try:
@@ -390,7 +397,6 @@ async def on_voice_member_speaking_state(member, ssrc, state):
         except Exception:
             val = 0
         if val & 1:
-            manager = voice_chat.get_manager(bot)
             if manager is not None:
                 manager.note_speaking(member.guild.id, member.id)
     except Exception as exc:
@@ -516,6 +522,29 @@ async def cmd_voice(ctx):
         f"• Replies spoken: {st.get('replies_spoken', 0)} | "
         f"Greetings: {st.get('joins_greeted', 0)} "
         f"(text: {st.get('joins_greeted_text', 0)})")
+    # Receive-path proof (full-reconnect fix): where exactly it breaks.
+    import time as _time
+    now = _time.time()
+
+    def _ago(epoch):
+        if not epoch:
+            return "never"
+        return f"{int(now - epoch)}s ago"
+
+    lines.append(
+        f"• UDP at socket: {st.get('udp_packets_seen', 0)} "
+        f"(last {_ago(st.get('udp_last_seen_at'))}) | "
+        f"Speaking events: {st.get('speaking_events_seen', 0)} | "
+        f"silent-speaking: {st.get('receive_silent_speaking', 0)}")
+    lines.append(
+        f"• Conn: {st.get('conn_state')} | socket reader alive: "
+        f"{st.get('socket_reader_alive')} | WS latency: "
+        f"{st.get('voice_ws_latency')} | DAVE: "
+        f"{st.get('dave_protocol_version')} | mode: {st.get('voice_mode')}")
+    lines.append(
+        f"• Reader error: {st.get('reader_error') or 'none'} | "
+        f"full reconnects: {st.get('full_reconnects', 0)} | "
+        f"self-test: {st.get('voice_selftest')}")
     err = st.get("last_voice_error") or ""
     if err:
         lines.append(f"• Last error: {err} "
