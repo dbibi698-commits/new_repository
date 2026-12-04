@@ -597,7 +597,7 @@ _mgr = VC.VoiceChat(None)
 _calls_tts = []
 
 
-def _fake_tts(text, voice="Aoede", agent_key=None):
+def _fake_tts(text, voice="Aoede", agent_key=None, timeout=None):
     _calls_tts.append((text, voice, agent_key))
     return (b"ack-audio-" + agent_key.encode(), "gemini-3.8-flash-tts")
 
@@ -1476,7 +1476,7 @@ class _FakeDaveSession:
     def __init__(self, ready=True, result=b"OPUS-FRAME", fail=False,
                  passthrough=False, epoch=None, status="ready",
                  execute_result=True, prepare_fail=False,
-                 group_ids=None, no_decryptor_for=()):
+                 group_ids=None, no_decryptor_for=(), fail_with=None):
         self.ready = ready
         self._result = result
         self._fail = fail
@@ -1493,6 +1493,10 @@ class _FakeDaveSession:
         # their packets fails with NoDecryptorForUser).
         self._group_ids = list(group_ids) if group_ids is not None else []
         self._no_decryptor = set(no_decryptor_for)
+        # Exact error decrypt() raises when _fail is set (default:
+        # NoDecryptorForUser; tests inject
+        # UnencryptedWhenPassthroughDisabled).
+        self._fail_with = fail_with
 
     def get_user_ids(self):
         return list(self._group_ids)
@@ -1505,7 +1509,9 @@ class _FakeDaveSession:
     def decrypt(self, user_id, media_type, packet):
         self.decrypt_calls.append((user_id, media_type, packet))
         if self._fail:
-            raise ValueError("Failed to decrypt: NoDecryptorForUser")
+            raise ValueError(
+                self._fail_with
+                or "Failed to decrypt: NoDecryptorForUser")
         return self._result
 
     def can_passthrough(self, user_id):
@@ -1700,6 +1706,112 @@ check("dave rtcp inactive: classic result, davey never touched",
                                     session=_FakeDaveSession())),
           _FakeClassicDecryptor()).decrypt_rtcp(b"raw")
       == _d_classic11.rtcp_result)
+
+# --- Unencrypted input (live 2026-12-04: dave_last_error
+# "DecryptionFailed(UnencryptedWhenPassthroughDisabled)", 30 fails,
+# 0 ok). The sender's DAVE session was not ready when it sent the
+# frame, so discord.py sent classic transport only — the frame IS
+# plaintext opus. davey itself reports this (its frame parser found
+# no MLS framing). Return it as-is and count it heard.
+_UNENC_ERR = ("Failed to decrypt: DecryptionFailed("
+              "UnencryptedWhenPassthroughDisabled)")
+_d_counts_u, _d_bump_u = _dave_counts()
+_d_dec_u = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1, session=_FakeDaveSession(
+                    fail=True, fail_with=_UNENC_ERR))),
+    _FakeClassicDecryptor(), bump=_d_bump_u)
+check("dave unencrypted input: plaintext opus returned as-is, counted heard",
+      _d_dec_u.decrypt_rtp(_FakeRTPPacket(1234)) == b"MLS-FRAME"
+      and _d_counts_u.get("dave_unencrypted_ok") == 1
+      and _d_counts_u.get("dave_decrypt_ok") == 1
+      and _d_counts_u.get("dave_decrypt_fail") in (None, 0))
+
+# ...but a NoDecryptorForUser failure is still a failure: those bytes
+# are MLS ciphertext, NOT opus, and must never reach the decoder.
+_d_counts_n, _d_bump_n = _dave_counts()
+_d_dec_n = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1, session=_FakeDaveSession(
+                    fail=True))),
+    _FakeClassicDecryptor(), bump=_d_bump_n)
+try:
+    _d_dec_n.decrypt_rtp(_FakeRTPPacket(1234))
+    _d_n_ok = False
+except _TestCryptoError:
+    _d_n_ok = True
+check("dave NoDecryptorForUser still fails (bytes are not opus)",
+      _d_n_ok and _d_counts_n.get("dave_decrypt_fail") == 1
+      and _d_counts_n.get("dave_unencrypted_ok") in (None, 0))
+
+# RTCP unencrypted: plain returned, NOT counted as a failure.
+_d_counts_ru, _d_bump_ru = _dave_counts()
+_d_classic_ru = _FakeClassicDecryptor()
+_d_dec_ru = VC.DaveAwareDecryptor(
+    _FakeDaveVC({12345: 999},
+                _FakeDaveConn(dave=1, session=_FakeDaveSession(
+                    fail=True, fail_with=_UNENC_ERR))),
+    _d_classic_ru, bump=_d_bump_ru)
+check("dave rtcp unencrypted: plain returned, not counted as failure",
+      _d_dec_ru.decrypt_rtcp(b"raw") == _d_classic_ru.rtcp_result
+      and _d_counts_ru.get("dave_rtcp_fail") in (None, 0))
+
+# Snapshot carries the new diagnostics: missing decryptors + SSRC map.
+# (The _members_without_decryptor + snapshot tests live with the
+# ratchet-refresh tests below, where _FakeVoiceChannel is defined.)
+check("manager status() disconnected branch carries the new dave keys",
+      "dave_unencrypted_ok" in VC.VoiceChat(_fbot).status()
+      and "dave_missing_decryptors" in VC.VoiceChat(_fbot).status()
+      and "dave_ssrc_to_id" in VC.VoiceChat(_fbot).status())
+
+# TTS: generate_speech reports the real failure reason (model +
+# status) instead of the generic line, and honours a timeout cap.
+_tts_urls = []
+_tts_timeouts = []
+
+
+def _fake_tts_post(url, json=None, timeout=None):
+    _tts_urls.append(url)
+    _tts_timeouts.append(timeout)
+    return FakeResp(429, {})
+
+
+_orig_tts_post = G.requests.post
+G.requests.post = _fake_tts_post
+_tts_audio, _tts_reason = G.generate_speech("hi", "Aoede",
+                                            agent_key="research",
+                                            timeout=25)
+check("generate_speech reports the real failure reason per model",
+      _tts_audio is None and "429" in _tts_reason
+      and len(_tts_urls) == len(G.TTS_MODELS)
+      and all(t == 25 for t in _tts_timeouts))
+
+# _tts_sync surfaces that reason in last_voice_error, and the ack
+# warm-up passes the short cap (best-effort: a slow endpoint must
+# not stall the warm-up for minutes).
+_tts_mgr = VC.VoiceChat(_fbot)
+_tts_mgr._tts_sync("hi", "Aoede", agent_key="research", timeout=25)
+check("_tts_sync surfaces the TTS failure reason in last_voice_error",
+      _tts_mgr._counters["tts_failed"] == 1
+      and "TTS returned no audio" in _tts_mgr._counters["last_voice_error"]
+      and _tts_mgr._counters["last_voice_error"] != "TTS returned no audio")
+G.requests.post = _orig_tts_post
+_warm_timeouts = []
+_orig_tts_sync = VC.VoiceChat._tts_sync
+
+
+def _rec_tts_sync(self, text, voice, agent_key=None, timeout=60):
+    _warm_timeouts.append(timeout)
+    return b"clip"
+
+
+VC.VoiceChat._tts_sync = _rec_tts_sync
+_warm_mgr = VC.VoiceChat(_fbot)
+_warm_mgr._gen_ack_clips_sync()
+VC.VoiceChat._tts_sync = _orig_tts_sync
+check("ack warm-up passes the short TTS timeout cap",
+      _warm_timeouts and all(t == 25 for t in _warm_timeouts)
+      and len(_warm_timeouts) == 6)
 
 
 class _FakeReader3:
@@ -2462,6 +2574,43 @@ VC.refresh_ratchets_for_guild(999999, reason="test")
 check("refresh_ratchets_for_guild with an unknown guild never raises",
       True)
 
+# _members_without_decryptor: the shared detection for the refresh
+# and the /health diagnostic.
+_mw_mgr = VC.VoiceChat(_fbot)
+_mw_sess = _FakeDaveSession(ready=True, epoch=1,
+                            group_ids=[1111, 999, 555],
+                            no_decryptor_for={555})
+_mw_vc = _FakeVC2(
+    _FakeVoiceChannel([_FakeMember(999), _FakeMember(555)]),
+    conn=_FakeDaveConn(dave=1, session=_mw_sess))
+check("_members_without_decryptor finds the member without one",
+      _mw_mgr._members_without_decryptor(_mw_vc, _mw_sess) == [555])
+_mw_sess_ok = _FakeDaveSession(ready=True, epoch=1,
+                               group_ids=[1111, 999, 555])
+check("_members_without_decryptor empty when all have one",
+      _mw_mgr._members_without_decryptor(_mw_vc, _mw_sess_ok) == [])
+check("_members_without_decryptor empty with no group",
+      _mw_mgr._members_without_decryptor(
+          _mw_vc, _FakeDaveSession(ready=True, epoch=1)) == [])
+
+# Snapshot carries the new diagnostics: missing decryptors + SSRC map.
+_snap_mw = _mw_mgr._conn_snapshot(_mw_vc)
+check("snapshot carries dave_missing_decryptors + dave_ssrc_to_id",
+      _snap_mw["dave_missing_decryptors"] == [555]
+      and _snap_mw["dave_group_members"] == [1111, 999, 555])
+_d_vc_map = _FakeDaveVC({1234: 999, 5678: 555},
+                        _FakeDaveConn(dave=1, session=_mw_sess_ok))
+_snap_map = _mw_mgr._conn_snapshot(_d_vc_map)
+check("snapshot carries the SSRC->user map",
+      _snap_map["dave_ssrc_to_id"] == {"1234": 999, "5678": 555}
+      and _snap_map["dave_missing_decryptors"] == [])
+_KA.set_status(dave_unencrypted_ok=3, dave_missing_decryptors=[555],
+               dave_ssrc_to_id={"1234": 999})
+check("keepalive _status accepts the new dave keys",
+      _KA._status.get("dave_unencrypted_ok") == 3
+      and _KA._status.get("dave_missing_decryptors") == [555]
+      and _KA._status.get("dave_ssrc_to_id") == {"1234": 999})
+
 # keepalive accepts the ratchet-refresh counter (set_status filters
 # unknown keys — without this the counter never reaches /health).
 _KA.set_status(dave_ratchet_refreshes=2)
@@ -2491,7 +2640,7 @@ _mgr_ab = VC.VoiceChat(None, agent_key="voice")
 _calls_ab = []
 
 
-def _fake_tts_ab(text, voice="Aoede", agent_key=None):
+def _fake_tts_ab(text, voice="Aoede", agent_key=None, timeout=None):
     _calls_ab.append((text, voice, agent_key))
     return (b"ack-audio-" + agent_key.encode(), "gemini-3.8-flash-tts")
 

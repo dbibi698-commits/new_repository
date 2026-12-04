@@ -85,9 +85,9 @@ def count_agent_keys_set():
                if os.environ.get(env, "").strip())
 
 
-def _post(model, body, agent_key=None):
+def _post(model, body, agent_key=None, timeout=TIMEOUT):
     url = f"{API_BASE}/{model}:generateContent?key={_api_key(agent_key)}"
-    resp = requests.post(url, json=body, timeout=TIMEOUT)
+    resp = requests.post(url, json=body, timeout=timeout)
     return resp
 
 
@@ -230,10 +230,13 @@ def _parse_voice_json(text):
     return transcript, agent_name
 
 
-def generate_speech(text, voice="Aoede", agent_key=None):
+def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
     """Text -> spoken audio bytes (MP3). Returns (bytes, model_used) or (None, error).
 
     agent_key: the agent speaking — its own key is used for the TTS call.
+    timeout: per-model-attempt cap (default 60s — a live reply is worth
+    waiting for; the ack-clip warm-up passes a shorter cap so a slow
+    endpoint cannot stall the whole warm-up for minutes).
     """
     body = {
         "contents": [{"parts": [{"text": text}]}],
@@ -244,14 +247,18 @@ def generate_speech(text, voice="Aoede", agent_key=None):
             },
         },
     }
+    last_error = "TTS failed on all models"
     for model in TTS_MODELS:
         try:
-            resp = _post(model, body, agent_key=agent_key)
-        except requests.RequestException:
+            resp = _post(model, body, agent_key=agent_key, timeout=timeout)
+        except requests.RequestException as exc:
+            last_error = f"{model}: {exc}"
             continue
         if resp.status_code in (404, 400):
+            last_error = f"{model}: HTTP {resp.status_code}"
             continue
         if resp.status_code != 200:
+            last_error = f"{model}: HTTP {resp.status_code}"
             continue
         try:
             parts = resp.json()["candidates"][0]["content"]["parts"]
@@ -259,6 +266,8 @@ def generate_speech(text, voice="Aoede", agent_key=None):
                 data = part.get("inlineData", {}).get("data")
                 if data:
                     return base64.b64decode(data), model
-        except (KeyError, IndexError, TypeError, ValueError):
+            last_error = f"{model}: 200 but no audio part"
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            last_error = f"{model}: bad response ({exc})"
             continue
-    return None, "TTS failed on all models"
+    return None, last_error

@@ -312,6 +312,12 @@ _ZERO_COUNTERS = {
     "dave_decrypt_ok": 0, "dave_decrypt_fail": 0,
     "dave_unknown_ssrc": 0, "dave_classic_ok": 0,
     "dave_rtcp_fail": 0,
+    # Frames that arrived UNENCRYPTED (the sender's DAVE session
+    # was not ready when it sent them, so discord.py sent classic
+    # transport only) and were accepted as plaintext opus — see
+    # DaveAwareDecryptor.decrypt_rtp. These also bump
+    # dave_decrypt_ok: the bot heard the audio.
+    "dave_unencrypted_ok": 0,
     # DAVE ratchet refreshes (see _refresh_dave_ratchets): how many
     # times the decryptor map was re-derived from the current group
     # because a member had no decryptor.
@@ -668,6 +674,20 @@ class DaveAwareDecryptor:
             plain = session.decrypt(user_id, _davey.MediaType.audio,
                                     frame)
         except Exception as exc:
+            # Unencrypted input: the sender's DAVE session was not
+            # ready when it sent this frame (discord.py only
+            # MLS-encrypts when the session is ready), so the frame
+            # is genuine plaintext opus, not MLS ciphertext — davey
+            # itself reports this ("UnencryptedWhenPassthroughDisabled":
+            # its frame parser found no MLS framing in the input).
+            # Return it as opus instead of failing every packet.
+            # Any OTHER decrypt error (no decryptor, bad key,
+            # corrupt) still fails — those bytes are NOT opus and
+            # must never reach the decoder.
+            if "UnencryptedWhenPassthroughDisabled" in str(exc):
+                self._note("dave_unencrypted_ok")
+                self._note("dave_decrypt_ok")
+                return frame
             # Passthrough: this sender's frames are genuinely
             # unencrypted classic opus — return them as-is.
             try:
@@ -702,7 +722,11 @@ class DaveAwareDecryptor:
                                    plain[8:])
             return plain[:8] + body
         except Exception as exc:
-            self._note("dave_rtcp_fail", exc)
+            # Unencrypted RTCP body (sender's session not ready) is
+            # expected plaintext, not a failure — return it without
+            # counting it. Any other decrypt error is counted.
+            if "UnencryptedWhenPassthroughDisabled" not in str(exc):
+                self._note("dave_rtcp_fail", exc)
             return plain
 
 
@@ -929,7 +953,8 @@ class VoiceChat:
                 "reader_active": None, "dave_decryptor": None,
                 "dave_session_ready": None, "dave_session_status": None,
                 "dave_epoch": None, "dave_pending_transitions": [],
-                "dave_group_members": [], "dave_last_error": ""}
+                "dave_group_members": [], "dave_last_error": "",
+                "dave_missing_decryptors": [], "dave_ssrc_to_id": {}}
         try:
             conn = getattr(vc, "_connection", None)
             if conn is not None:
@@ -990,6 +1015,29 @@ class VoiceChat:
                             if members:
                                 snap["dave_group_members"] = [
                                     int(u) for u in members]
+                        except Exception:
+                            pass
+                        # Members in the channel + group but WITHOUT
+                        # a decryptor — the exact condition the
+                        # ratchet refresh fixes. Non-empty + zero
+                        # refreshes means the refresh never fired.
+                        try:
+                            snap["dave_missing_decryptors"] = (
+                                self._members_without_decryptor(
+                                    vc, session))
+                        except Exception:
+                            pass
+                        # SSRC -> user id map the decryptor uses to
+                        # pick the decryptor for each packet. If a
+                        # packet's SSRC maps to an id with no
+                        # decryptor, decrypt fails NoDecryptorForUser
+                        # even when the real speaker has one.
+                        try:
+                            ssrc_map = getattr(vc, "_ssrc_to_id", None)
+                            if ssrc_map:
+                                snap["dave_ssrc_to_id"] = {
+                                    str(int(k)): int(v)
+                                    for k, v in dict(ssrc_map).items()}
                         except Exception:
                             pass
                 except Exception:
@@ -1165,7 +1213,8 @@ class VoiceChat:
                     "reader_active": None, "dave_decryptor": None,
                     "dave_session_ready": None, "dave_session_status": None,
                     "dave_epoch": None, "dave_pending_transitions": [],
-                    "dave_group_members": [], "dave_last_error": ""})
+                    "dave_group_members": [], "dave_last_error": "",
+                    "dave_missing_decryptors": [], "dave_ssrc_to_id": {}})
         return out
 
     def _push_status(self):
@@ -1274,14 +1323,18 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] ack warm-up failed ({exc})")
 
-    def _tts_sync(self, text, voice, agent_key=None):
+    def _tts_sync(self, text, voice, agent_key=None, timeout=60):
         """generate_speech with tts_ok/tts_failed counting (sync).
 
-        Returns audio bytes or None. Never raises.
+        Returns audio bytes or None. Never raises. `timeout` is the
+        per-model-attempt cap — the ack-clip warm-up passes a short
+        one (best-effort: a slow endpoint must not stall the whole
+        warm-up for minutes); live replies use the full 60s.
         """
         try:
-            audio, _model = generate_speech(text, voice,
-                                            agent_key=agent_key)
+            audio, reason = generate_speech(text, voice,
+                                            agent_key=agent_key,
+                                            timeout=timeout)
         except Exception as exc:
             self._bump("tts_failed")
             self._set_error(f"TTS error: {exc}")
@@ -1290,7 +1343,9 @@ class VoiceChat:
             self._bump("tts_ok")
             return audio
         self._bump("tts_failed")
-        self._set_error("TTS returned no audio")
+        # Surface the real reason (model + status/timeout) instead of
+        # the generic line — /health is the only TTS diagnostic.
+        self._set_error(f"TTS returned no audio ({reason})")
         return None
 
     async def _tts(self, text, voice, agent_key=None):
@@ -1306,8 +1361,12 @@ class VoiceChat:
                 continue  # agent-bound: only this agent's clip
             if agent.key in self._ack_clips:
                 continue  # already cached — never burn a TTS call twice
+            # Best-effort warm-up: 25s per model attempt, so a slow
+            # endpoint cannot stall the whole warm-up for minutes
+            # (live: 1 clip in 5 min at the 60s cap). Live replies
+            # still use the full timeout via _tts().
             audio = self._tts_sync(agent.ack, agent.voice,
-                                   agent_key=agent.key)
+                                   agent_key=agent.key, timeout=25)
             if audio:
                 clips[agent.key] = audio
         return clips
@@ -1814,6 +1873,53 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] dave reconcile error: {exc}")
 
+    def _members_without_decryptor(self, vc, session):
+        """Channel members in the MLS group but WITHOUT a decryptor.
+
+        Returns a list of user ids. Empty means every current speaker
+        has a decryptor (or there is no group / no channel members).
+        The check is get_decryption_stats(uid): it raises
+        NoDecryptorForUser exactly when the decryptor map has no
+        entry for that user — the same map decrypt() looks up, so
+        this cannot disagree with the live decrypt path. Shared by
+        _refresh_dave_ratchets (the fix) and _conn_snapshot (the
+        /health diagnostic). Never raises.
+        """
+        try:
+            group_ids = set(int(u) for u in (
+                session.get_user_ids() or []))
+        except Exception:
+            return []
+        if not group_ids:
+            return []
+        try:
+            channel = getattr(vc, "channel", None)
+            members = list(getattr(channel, "members", []) or [])
+        except Exception:
+            return []
+        self_id = None
+        try:
+            self_id = getattr(getattr(self.bot, "user", None),
+                              "id", None)
+        except Exception:
+            pass
+        missing = []
+        for member in members:
+            try:
+                uid = int(getattr(member, "id", 0) or 0)
+            except Exception:
+                continue
+            if not uid or uid == self_id or uid not in group_ids:
+                continue
+            try:
+                session.get_decryption_stats(uid)
+            except Exception:
+                # Any failure for a group member means no usable
+                # decryptor for them (the documented failure is
+                # NoDecryptorForUser).
+                missing.append(uid)
+        return missing
+
     def _refresh_dave_ratchets(self, guild, reason=""):
         """Re-derive DAVE decryptors from the session's CURRENT group.
 
@@ -1859,42 +1965,10 @@ class VoiceChat:
                     return False
             except Exception:
                 return False
-            try:
-                group_ids = set(int(u) for u in (
-                    session.get_user_ids() or []))
-            except Exception:
-                return False
-            if not group_ids:
-                return False
             # Who is in this voice channel right now (excluding the
             # bot itself)? A member in the group but WITHOUT a
             # decryptor is the stale-ratchet case this fixes.
-            try:
-                channel = getattr(vc, "channel", None)
-                members = list(getattr(channel, "members", []) or [])
-            except Exception:
-                members = []
-            self_id = None
-            try:
-                self_id = getattr(getattr(self.bot, "user", None),
-                                  "id", None)
-            except Exception:
-                pass
-            missing = []
-            for member in members:
-                try:
-                    uid = int(getattr(member, "id", 0) or 0)
-                except Exception:
-                    continue
-                if not uid or uid == self_id or uid not in group_ids:
-                    continue
-                try:
-                    session.get_decryption_stats(uid)
-                except Exception:
-                    # Any failure for a group member means no usable
-                    # decryptor for them (the documented failure is
-                    # NoDecryptorForUser).
-                    missing.append(uid)
+            missing = self._members_without_decryptor(vc, session)
             if not missing:
                 return False
             last = self._last_ratchet_refresh.get(guild.id, 0)
@@ -2585,7 +2659,8 @@ def status():
                     "voice_mode": None, "reader_active": None,
                     "dave_session_ready": None, "dave_session_status": None,
                     "dave_epoch": None, "dave_pending_transitions": [],
-                    "dave_group_members": [], "dave_last_error": ""})
+                    "dave_group_members": [], "dave_last_error": "",
+                    "dave_missing_decryptors": [], "dave_ssrc_to_id": {}})
         return out
     return _manager.status()
 
