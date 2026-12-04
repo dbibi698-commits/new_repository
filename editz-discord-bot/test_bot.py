@@ -1474,12 +1474,19 @@ class _FakeClassicDecryptor:
 class _FakeDaveSession:
     """Stands in for davey.DaveSession (live MLS session)."""
     def __init__(self, ready=True, result=b"OPUS-FRAME", fail=False,
-                 passthrough=False):
+                 passthrough=False, epoch=None, status="ready",
+                 execute_result=True, prepare_fail=False):
         self.ready = ready
         self._result = result
         self._fail = fail
         self._passthrough = passthrough
+        self.epoch = epoch
+        self.status = status
         self.decrypt_calls = []
+        self.prepare_calls = []
+        self.execute_calls = []
+        self.execute_result = execute_result
+        self.prepare_fail = prepare_fail
 
     def decrypt(self, user_id, media_type, packet):
         self.decrypt_calls.append((user_id, media_type, packet))
@@ -1490,11 +1497,21 @@ class _FakeDaveSession:
     def can_passthrough(self, user_id):
         return self._passthrough
 
+    def prepare_transition(self, transition_id, protocol_version):
+        self.prepare_calls.append((transition_id, protocol_version))
+        if self.prepare_fail:
+            raise ValueError("prepare boom")
+
+    def execute_transition(self, transition_id):
+        self.execute_calls.append(transition_id)
+        return self.execute_result
+
 
 class _FakeDaveConn:
-    def __init__(self, dave=1, session=None):
+    def __init__(self, dave=1, session=None, pending=None):
         self.dave_protocol_version = dave
         self.dave_session = session
+        self.dave_pending_transitions = dict(pending or {})
 
 
 class _FakeDaveVC:
@@ -2127,6 +2144,815 @@ check("social.py exists and is importable with platform funcs",
       and hasattr(SOC, "upload_instagram")
       and hasattr(SOC, "upload_facebook")
       and hasattr(SOC, "mux_video_audio"))
+
+# ---------------------------------------------------------------- dave handshake + turn hub (part 1)
+print("== dave handshake + turn hub (part 1) ==")
+# Root cause proven live 2026-12-04: dave_decrypt_ok 0, dave_decrypt_fail
+# 137, audio_frames_received 0 while UDP arrived and the user spoke.
+# discord.py 2.7.1 never calls dave_session.prepare_transition() or
+# execute_transition(), so the session stays not-ready forever (decrypt
+# looks up decryptors populated ONLY by prepare_transition). These
+# tests prove the handshake patch, the watchdog reconciler, the
+# agent-bound managers, and the turn hub.
+
+# install is idempotent (module-level flag; safe to call repeatedly).
+check("install_dave_handshake_patch installs once, idempotent",
+      VC.install_dave_handshake_patch() is True
+      and VC.install_dave_handshake_patch() is True
+      and VC._HANDSHAKE_PATCHED is True)
+
+import discord.gateway as _gw_mod
+from discord.voice_state import VoiceConnectionState as _VCSCls
+_WSCls = _gw_mod.DiscordVoiceWebSocket
+
+
+def _fake_ws(session, dave=1):
+    ws = object.__new__(_WSCls)
+    ws._connection = _FakeDaveConn(dave=dave, session=session)
+    sent = []
+
+    async def _send_as_json(payload):
+        sent.append(payload)
+
+    ws.send_as_json = _send_as_json
+    return ws, sent
+
+
+# send_transition_ready wrapper: prepare BEFORE the original sends op 23.
+_sess_h = _FakeDaveSession(ready=False, epoch=2)
+_ws_h, _sent_h = _fake_ws(_sess_h, dave=1)
+_asyncio.run(_ws_h.send_transition_ready(7))
+check("send_transition_ready wrapper prepares before the original",
+      _sess_h.prepare_calls == [(7, 1)]
+      and _sent_h == [{"op": _WSCls.DAVE_TRANSITION_READY,
+                       "d": {"transition_id": 7}}])
+
+# No session: the original still sends, never raises.
+_ws_ns, _sent_ns = _fake_ws(None, dave=1)
+_asyncio.run(_ws_ns.send_transition_ready(7))
+check("send_transition_ready with no session still sends, never raises",
+      len(_sent_ns) == 1
+      and _sent_ns[0]["d"] == {"transition_id": 7})
+
+# Version 0: no prepare, the original still sends.
+_sess_v0 = _FakeDaveSession()
+_ws_v0, _sent_v0 = _fake_ws(_sess_v0, dave=0)
+_asyncio.run(_ws_v0.send_transition_ready(7))
+check("send_transition_ready with version 0 never prepares",
+      _sess_v0.prepare_calls == [] and len(_sent_v0) == 1)
+
+# prepare raising: swallowed, the original still sends.
+_sess_pf = _FakeDaveSession(prepare_fail=True)
+_ws_pf, _sent_pf = _fake_ws(_sess_pf, dave=1)
+_asyncio.run(_ws_pf.send_transition_ready(7))
+check("send_transition_ready survives a failing prepare",
+      len(_sent_pf) == 1)
+
+
+def _fake_vcs(session, pending, version=0):
+    vcs = object.__new__(_VCSCls)
+    vcs.dave_pending_transitions = dict(pending)
+    vcs.dave_protocol_version = version
+    vcs.dave_downgraded = False
+    vcs.dave_session = session
+    return vcs
+
+
+# _execute_transition wrapper: original first, then execute.
+_sess_e = _FakeDaveSession(ready=False, epoch=2)
+_vcs_e = _fake_vcs(_sess_e, {7: 1})
+_asyncio.run(_vcs_e._execute_transition(7))
+check("execute wrapper runs execute_transition after the original",
+      _sess_e.execute_calls == [7]
+      and _vcs_e.dave_protocol_version == 1
+      and _vcs_e.dave_pending_transitions == {})
+
+# execute returning False: prepare first, then execute again.
+_sess_fb = _FakeDaveSession(execute_result=False)
+_vcs_fb = _fake_vcs(_sess_fb, {7: 1})
+_asyncio.run(_vcs_fb._execute_transition(7))
+check("execute returning False retries prepare-then-execute",
+      _sess_fb.execute_calls == [7, 7]
+      and _sess_fb.prepare_calls == [(7, 1)])
+
+# No session: never raises, the original still runs.
+_vcs_ns = _fake_vcs(None, {7: 1})
+_asyncio.run(_vcs_ns._execute_transition(7))
+check("execute wrapper with no session never raises",
+      _vcs_ns.dave_protocol_version == 1)
+
+# Version 0 after the original: execute is skipped.
+_sess_z = _FakeDaveSession()
+_vcs_z = _fake_vcs(_sess_z, {7: 0})
+_asyncio.run(_vcs_z._execute_transition(7))
+check("execute wrapper skips version 0",
+      _sess_z.execute_calls == [] and _vcs_z.dave_protocol_version == 0)
+
+# Reconciler: pending transitions are prepared.
+_rec_mgr = VC.VoiceChat(_fbot)
+_sess_p = _FakeDaveSession(ready=False, epoch=5)
+_rec_mgr._vcs[111] = _FakeVC2(
+    _ch, conn=_FakeDaveConn(dave=1, session=_sess_p, pending={3: 1, 9: 1}))
+_rec_mgr._reconcile_dave_session(_guild)
+check("reconciler prepares pending transitions",
+      _sess_p.prepare_calls == [(3, 1), (9, 1)])
+_rec_mgr._reconcile_dave_session(_guild)
+check("reconciler rate-limited to once per 30s",
+      _sess_p.prepare_calls == [(3, 1), (9, 1)])
+
+# Reconciler: last-resort prepare(0) when the group is established.
+_rec_mgr2 = VC.VoiceChat(_fbot)
+_sess_lr = _FakeDaveSession(ready=False, epoch=5)
+_rec_mgr2._vcs[111] = _FakeVC2(
+    _ch, conn=_FakeDaveConn(dave=1, session=_sess_lr, pending={}))
+_rec_mgr2._reconcile_dave_session(_guild)
+check("reconciler last-resort prepare(0) when group established",
+      _sess_lr.prepare_calls == [(0, 1)])
+
+# Reconciler: nothing pending + no group -> nothing to do.
+_rec_mgr3 = VC.VoiceChat(_fbot)
+_sess_ng = _FakeDaveSession(ready=False, epoch=None)
+_rec_mgr3._vcs[111] = _FakeVC2(
+    _ch, conn=_FakeDaveConn(dave=1, session=_sess_ng, pending={}))
+_rec_mgr3._reconcile_dave_session(_guild)
+check("reconciler does nothing with no pending and no group",
+      _sess_ng.prepare_calls == [])
+
+# Reconciler: ready session / version 0 -> nothing to do, never raises.
+_sess_rdy = _FakeDaveSession(ready=True, epoch=5)
+_rec_mgr3._vcs[111] = _FakeVC2(
+    _ch, conn=_FakeDaveConn(dave=1, session=_sess_rdy, pending={3: 1}))
+_rec_mgr3._reconcile_dave_session(_guild)
+_sess_v0r = _FakeDaveSession(ready=False, epoch=5)
+_rec_mgr3._vcs[111] = _FakeVC2(
+    _ch, conn=_FakeDaveConn(dave=0, session=_sess_v0r, pending={3: 1}))
+_rec_mgr3._reconcile_dave_session(_guild)
+check("reconciler skips a ready session and version 0",
+      _sess_rdy.prepare_calls == [] and _sess_v0r.prepare_calls == [])
+
+# Watchdog calls the reconciler once its 4 checks pass (healthy client).
+_wd_mgr = VC.VoiceChat(_fbot)
+_sess_wd = _FakeDaveSession(ready=False, epoch=2)
+_wd_mgr._vcs[111] = _FakeVC2(
+    _ch, conn=_FakeDaveConn(dave=1, session=_sess_wd, pending={4: 1}))
+_asyncio.run(_wd_mgr._watchdog_check(_guild))
+check("watchdog calls the dave reconciler when healthy",
+      _sess_wd.prepare_calls == [(4, 1)])
+
+# _conn_snapshot carries the five new dave fields.
+_snap_mgr = VC.VoiceChat(_fbot)
+_sess_s = _FakeDaveSession(ready=True, epoch=3, status="ready")
+_dec_s = VC.DaveAwareDecryptor(_FakeDaveVC({}, None),
+                               _FakeClassicDecryptor())
+_dec_s._note("dave_decrypt_fail", "boom")
+_vc_s = _FakeVC2(_ch, conn=_FakeDaveConn(dave=1, session=_sess_s,
+                                        pending={5: 1}),
+                 reader=_FakeReader3(decryptor=_dec_s))
+_snap = _snap_mgr._conn_snapshot(_vc_s)
+check("snapshot carries the five new dave fields",
+      _snap["dave_session_ready"] is True
+      and _snap["dave_session_status"] == "ready"
+      and _snap["dave_epoch"] == 3
+      and _snap["dave_pending_transitions"] == [5]
+      and _snap["dave_last_error"] == "boom")
+_vc_ns2 = _FakeVC2(_ch, conn=_FakeDaveConn(dave=1, session=None,
+                                          pending={}))
+_snap2 = _snap_mgr._conn_snapshot(_vc_ns2)
+check("snapshot dave fields default when no session",
+      _snap2["dave_session_ready"] is None
+      and _snap2["dave_session_status"] is None
+      and _snap2["dave_epoch"] is None
+      and _snap2["dave_pending_transitions"] == []
+      and _snap2["dave_last_error"] == "")
+
+# status() disconnected branch + module status() carry the five fields.
+_st_disc = VC.VoiceChat(_fbot).status()
+check("manager status() disconnected branch carries the dave fields",
+      _st_disc["dave_session_ready"] is None
+      and _st_disc["dave_session_status"] is None
+      and _st_disc["dave_epoch"] is None
+      and _st_disc["dave_pending_transitions"] == []
+      and _st_disc["dave_last_error"] == "")
+check("module status() (no manager) carries the dave fields",
+      all(k in VC.status() for k in ("dave_session_ready",
+                                      "dave_session_status", "dave_epoch",
+                                      "dave_pending_transitions",
+                                      "dave_last_error")))
+
+# keepalive accepts the five new keys (set_status filters unknown keys).
+_KA.set_status(dave_session_ready=True, dave_session_status="ready",
+               dave_epoch=3, dave_pending_transitions=[5],
+               dave_last_error="boom")
+check("keepalive _status accepts the five new dave fields",
+      _KA._status["dave_session_ready"] is True
+      and _KA._status["dave_session_status"] == "ready"
+      and _KA._status["dave_epoch"] == 3
+      and _KA._status["dave_pending_transitions"] == [5]
+      and _KA._status["dave_last_error"] == "boom")
+
+# Agent-bound manager: only its own ack clip is warmed.
+_mgr_ab = VC.VoiceChat(None, agent_key="voice")
+_calls_ab = []
+
+
+def _fake_tts_ab(text, voice="Aoede", agent_key=None):
+    _calls_ab.append((text, voice, agent_key))
+    return (b"ack-audio-" + agent_key.encode(), "gemini-3.8-flash-tts")
+
+
+_orig_speech2 = VC.generate_speech
+VC.generate_speech = _fake_tts_ab
+_asyncio.run(_mgr_ab._warm_ack_clips())
+VC.generate_speech = _orig_speech2
+check("agent-bound manager warms only its own ack clip",
+      set(_mgr_ab._ack_clips) == {"voice"} and len(_calls_ab) == 1
+      and _calls_ab[0] == (BY_KEY["voice"].ack, "Sulafat", "voice"))
+check("agent-bound pick_greet_agent returns its own agent (no rotation)",
+      _mgr_ab.pick_greet_agent(42) is BY_KEY["voice"]
+      and _mgr_ab.pick_greet_agent(42) is BY_KEY["voice"])
+
+
+class _FakeVoiceCh:
+    def __init__(self, members):
+        self.members = members
+        self.id = 5
+        self.name = "general"
+
+
+# Agent-bound _greet_present is a no-op; Aigent still greets.
+_greet_calls = []
+
+
+async def _fake_greet(guild, member, channel):
+    _greet_calls.append(member.id)
+    return True
+
+
+_mgr_ab2 = VC.VoiceChat(_fbot, agent_key="voice")
+_mgr_ab2.greet_voice_member = _fake_greet
+_mgr_ab2._vcs[111] = _FakeVC2(_FakeVoiceCh([_FakeMember(999)]))
+_asyncio.run(_mgr_ab2._greet_present(_guild))
+check("agent-bound _greet_present is a no-op",
+      _greet_calls == [])
+_mgr_gp = VC.VoiceChat(_fbot)
+_mgr_gp.greet_voice_member = _fake_greet
+_mgr_gp._vcs[111] = _FakeVC2(_FakeVoiceCh([_FakeMember(999)]))
+_asyncio.run(_mgr_gp._greet_present(_guild))
+check("aigent _greet_present still greets present members",
+      _greet_calls == [999])
+
+# Hub greet cooldown: one manager greeting blocks the others.
+_mgr_g1 = VC.VoiceChat(None)
+_mgr_g2 = VC.VoiceChat(None, agent_key="voice")
+check("hub greet cooldown: first manager greets",
+      _mgr_g1.should_greet(4242, 77, now=2000.0) is True)
+check("hub greet cooldown: second manager does NOT greet same user",
+      _mgr_g2.should_greet(4242, 77, now=2001.0) is False)
+check("hub greet cooldown: after 10 min greets again",
+      _mgr_g2.should_greet(4242, 77, now=2000.0 + 601) is True)
+
+# Turn claim: first wins, same manager re-claims, expires after 3s.
+_mgr_c1 = VC.VoiceChat(None)
+_mgr_c2 = VC.VoiceChat(None, agent_key="research")
+check("turn claim: first manager wins",
+      _mgr_c1._claim_turn(9101, now=1000.0) is True
+      and _mgr_c2._claim_turn(9101, now=1001.0) is False)
+check("turn claim: same manager re-claims",
+      _mgr_c1._claim_turn(9101, now=1001.0) is True)
+check("turn claim: expires after 3s",
+      _mgr_c2._claim_turn(9101, now=1004.0) is True)
+VC._TURN_CLAIMS.pop(9101, None)
+
+# Bot-turn window: open/closed + known bot ids.
+VC.set_bot_turns_allowed(9201, 60)
+check("bot-turn window opens", VC.bot_turns_allowed(9201) is True)
+VC.set_bot_turns_allowed(9202, -1)
+check("bot-turn window closed when expired",
+      VC.bot_turns_allowed(9202) is False)
+VC.register_bot_user("voice", 555)
+check("register_bot_user records the id", 555 in VC._BOT_USER_IDS)
+
+# Bot-turn gating inside _process_turn.
+_orig_understand3 = VC.understand_voice
+_understand_calls = []
+
+
+def _fake_understand_rec(wav, lines):
+    _understand_calls.append(True)
+    return ("Research Agent, idea dao", "Research Agent")
+
+
+VC.understand_voice = _fake_understand_rec
+_respond_calls = []
+
+
+async def _fake_respond(guild, member, transcript, agent):
+    _respond_calls.append(agent.key)
+
+
+def _bot_case(gid, uid, bot_flag):
+    mem = _FakeMember(uid)
+    mem.bot = bot_flag
+    g = _FakeGuild(_FakeChannel(), mem)
+    g.id = gid
+    mgr = VC.VoiceChat(_FakeBot(g))
+    mgr._respond_to_turn = _fake_respond
+    return mgr
+
+
+# (a) bot author, window closed -> dropped before understand.
+_mgr_ba = _bot_case(9211, 555, True)
+_understand_calls.clear()
+_asyncio.run(_mgr_ba._process_turn(9211, 555, b"fake-wav"))
+check("bot author dropped when the bot-turn window is closed",
+      _understand_calls == [] and _respond_calls == [])
+# (b) bot author, window open AND id registered -> processed.
+VC.set_bot_turns_allowed(9212, 60)
+_mgr_bb = _bot_case(9212, 555, True)
+_understand_calls.clear()
+_respond_calls.clear()
+_asyncio.run(_mgr_bb._process_turn(9212, 555, b"fake-wav"))
+check("bot author processed when window open and id registered",
+      len(_understand_calls) == 1 and _respond_calls == ["research"])
+# (c) bot author, window open but id NOT registered -> dropped.
+VC.set_bot_turns_allowed(9213, 60)
+_mgr_bc = _bot_case(9213, 556, True)
+_understand_calls.clear()
+_respond_calls.clear()
+_asyncio.run(_mgr_bc._process_turn(9213, 556, b"fake-wav"))
+check("bot author dropped when window open but id unregistered",
+      _understand_calls == [] and _respond_calls == [])
+VC.understand_voice = _orig_understand3
+
+# Manager registry helpers.
+VC.register_manager("research", _mgr_c2)
+check("register/get_agent_manager round-trips",
+      VC.get_agent_manager("research") is _mgr_c2)
+check("all_managers returns a copy",
+      VC.all_managers().get("research") is _mgr_c2
+      and (lambda d: (d.pop("research"),
+                      "research" in VC.all_managers())[1])(
+          VC.all_managers()))
+check("get_agent_manager unknown -> None",
+      VC.get_agent_manager("nope") is None)
+VC._AGENT_MANAGERS.pop("research", None)
+
+# Routing handoff: the called agent's own manager responds.
+_target_mgr = VC.VoiceChat(None, agent_key="voice")
+_target_calls = []
+
+
+async def _fake_target_respond(guild, member, transcript, agent):
+    _target_calls.append((member.id, transcript, agent.key))
+
+
+_target_answer = []
+
+
+async def _fake_target_answer(guild, member):
+    _target_answer.append(member.id)
+
+
+_target_mgr._respond_to_turn = _fake_target_respond
+_target_mgr._answer_as_bot = _fake_target_answer
+VC.register_manager("voice", _target_mgr)
+_g9301 = _FakeGuild(_FakeChannel(), _FakeMember(999))
+_g9301.id = 9301
+_claimer = VC.VoiceChat(_FakeBot(_g9301))
+_claimer_calls = []
+
+
+async def _fake_claimer_respond(guild, member, transcript, agent):
+    _claimer_calls.append(agent.key)
+
+
+_claimer_answer = []
+
+
+async def _fake_claimer_answer(guild, member):
+    _claimer_answer.append(member.id)
+
+
+_claimer._respond_to_turn = _fake_claimer_respond
+_claimer._answer_as_bot = _fake_claimer_answer
+VC.understand_voice = lambda wav, lines: ("Voice Agent, hello",
+                                          "Voice Agent")
+_asyncio.run(_claimer._process_turn(9301, 999, b"fake-wav"))
+check("routing handoff calls the target manager's _respond_to_turn",
+      _target_calls == [(999, "Voice Agent, hello", "voice")]
+      and _claimer_calls == [])
+VC.understand_voice = lambda wav, lines: ("Aigent, hello", None)
+_asyncio.run(_claimer._process_turn(9301, 999, b"fake-wav"))
+check("bot-name turn routes to the voice manager's _answer_as_bot",
+      _target_answer == [999] and _claimer_answer == [])
+VC._AGENT_MANAGERS.pop("voice", None)
+VC._TURN_CLAIMS.pop(9301, None)
+
+# No target registered -> the claiming manager responds itself.
+_g9302 = _FakeGuild(_FakeChannel(), _FakeMember(999))
+_g9302.id = 9302
+_claimer2 = VC.VoiceChat(_FakeBot(_g9302))
+_claimer2._respond_to_turn = _fake_claimer_respond
+_claimer_calls.clear()
+VC.understand_voice = lambda wav, lines: ("Voice Agent, hello",
+                                          "Voice Agent")
+_asyncio.run(_claimer2._process_turn(9302, 999, b"fake-wav"))
+check("no target registered -> claiming manager responds itself",
+      _claimer_calls == ["voice"])
+VC.understand_voice = _orig_understand3
+VC._TURN_CLAIMS.pop(9302, None)
+
+# get_manager registers the main manager as "aigent".
+_mgr_gm = VC.get_manager(_fbot)
+check("get_manager registers the aigent manager",
+      _mgr_gm is not None and VC.get_agent_manager("aigent") is _mgr_gm
+      and VC.all_managers().get("aigent") is _mgr_gm)
+
+# ---------------------------------------------------------------- multi-client agent bots
+print("== multi-client agent bots ==")
+import types as _types
+
+import agents_bot as AB
+import voice_hub as VH
+
+for _k, _env in AB.AGENT_TOKEN_ENV.items():
+    os.environ.pop(_env, None)
+
+check("AGENT_TOKEN_ENV has all 6 agents",
+      set(AB.AGENT_TOKEN_ENV) == {"research", "script", "voice", "visual",
+                                  "editor", "dm"}
+      and all(v.startswith("DISCORD_TOKEN_")
+              for v in AB.AGENT_TOKEN_ENV.values()))
+
+# Fake intent probe (no network): create_agent_bot must use
+# bot._probe_privileged_intents, so patching it here is the real path.
+_orig_probe2 = B._probe_privileged_intents
+B._probe_privileged_intents = lambda token: (True, True)
+
+check("create_agent_bot returns None with missing token",
+      AB.create_agent_bot(BY_KEY["research"]) is None)
+os.environ["DISCORD_TOKEN_RESEARCH"] = "fake-token"
+_rbot = AB.create_agent_bot(BY_KEY["research"])
+check("create_agent_bot builds a Bot with a token (no network, no start)",
+      _rbot is not None and _rbot._agent is BY_KEY["research"])
+check("agent bot has no text commands",
+      len(list(_rbot.commands)) == 0 and _rbot.get_command("help") is None)
+check("agent bot event wiring exists (ready/voice-state/speaking)",
+      callable(getattr(_rbot, "on_ready", None))
+      and callable(getattr(_rbot, "on_voice_state_update", None))
+      and callable(getattr(_rbot, "on_voice_member_speaking_state", None)))
+check("agent bot intents follow the probe (both on)",
+      _rbot.intents.members is True and _rbot.intents.message_content is True
+      and _rbot.intents.voice_states is True)
+os.environ["DISCORD_TOKEN_SCRIPT"] = "fake-token-2"
+B._probe_privileged_intents = lambda token: (False, False)
+_sbot = AB.create_agent_bot(BY_KEY["script"])
+check("agent bot intents follow the probe (both off -> limited)",
+      _sbot is not None and _sbot.intents.members is False
+      and _sbot.intents.message_content is False
+      and _sbot.intents.voice_states is True)
+B._probe_privileged_intents = _orig_probe2
+os.environ.pop("DISCORD_TOKEN_RESEARCH", None)
+os.environ.pop("DISCORD_TOKEN_SCRIPT", None)
+
+
+class _FakeMgrBot:
+    def __init__(self, uid=None):
+        self.user = _FakeUser(uid) if uid is not None else None
+
+    def get_guild(self, gid):
+        return _types.SimpleNamespace(id=gid)
+
+
+class _FakeVCChannel:
+    def __init__(self, cid, name="general", members=None):
+        self.id = cid
+        self.name = name
+        self.members = list(members or [])
+
+
+class _FakeAgentVC:
+    def __init__(self, channel, connected=True):
+        self.channel = channel
+        self._connected = connected
+
+    def is_connected(self):
+        return self._connected
+
+    def is_listening(self):
+        return True
+
+
+class _FakeMgr:
+    def __init__(self, key, uid=None, vcs=None, status_dict=None):
+        self.key = key
+        self.agent_key = key
+        self.bot = _FakeMgrBot(uid)
+        self._vcs = dict(vcs or {})
+        self._status = dict(status_dict or {})
+        self._last_greet = {}
+        self.played = []
+
+    def status(self):
+        return dict(self._status)
+
+    async def play_text(self, guild, text, voice, agent_key=None):
+        self.played.append((text, voice, agent_key))
+        return True
+
+
+class _FakeTargetMgr(_FakeMgr):
+    """Target manager whose counters rise when it hears a turn."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._turns = 0
+        self._replies = 0
+        self._frames = 0
+
+    def status(self):
+        return {"voice_connected": True, "voice_channel": "general",
+                "listening": True,
+                "audio_frames_received": self._frames,
+                "dave_decrypt_ok": 5, "dave_decrypt_fail": 0,
+                "turns_finalized": self._turns,
+                "replies_spoken": self._replies,
+                "last_voice_error": ""}
+
+
+# ---------------------------------------------------------------- aggregate status
+VH._LOCAL_MANAGERS.clear()
+for _k, _env in AB.AGENT_TOKEN_ENV.items():
+    os.environ.pop(_env, None)
+_agg = VH.aggregate_agent_status()
+_exp_fields = {"token_present", "bot_online", "voice_connected",
+               "voice_channel", "listening", "audio_frames_received",
+               "dave_decrypt_ok", "dave_decrypt_fail", "turns_finalized",
+               "last_error", "guilds"}
+check("aggregate_agent_status shape for missing managers",
+      set(_agg) == {"research", "script", "voice", "visual", "editor", "dm"}
+      and all(set(v) == _exp_fields for v in _agg.values())
+      and all(v["token_present"] is False and v["bot_online"] is False
+              and v["voice_connected"] is False and v["voice_channel"] is None
+              and v["listening"] is False
+              and v["audio_frames_received"] == 0
+              and v["dave_decrypt_ok"] == 0 and v["dave_decrypt_fail"] == 0
+              and v["turns_finalized"] == 0 and v["last_error"] == ""
+              and v["guilds"] == []
+              for v in _agg.values()))
+check("keepalive accepts the agents aggregate key",
+      "agents" in _KA._status)
+os.environ["DISCORD_TOKEN_RESEARCH"] = "fake-token"
+_fmgr = _FakeMgr("research", uid=555, status_dict={
+    "voice_connected": True, "voice_channel": "general", "listening": True,
+    "audio_frames_received": 42, "dave_decrypt_ok": 7, "dave_decrypt_fail": 1,
+    "turns_finalized": 3, "last_voice_error": ""})
+VH.register_local_manager("research", _fmgr)
+_agg2 = VH.aggregate_agent_status()
+check("aggregate_agent_status shape for present manager",
+      _agg2["research"]["token_present"] is True
+      and _agg2["research"]["bot_online"] is True
+      and _agg2["research"]["voice_connected"] is True
+      and _agg2["research"]["voice_channel"] == "general"
+      and _agg2["research"]["listening"] is True
+      and _agg2["research"]["audio_frames_received"] == 42
+      and _agg2["research"]["dave_decrypt_ok"] == 7
+      and _agg2["research"]["dave_decrypt_fail"] == 1
+      and _agg2["research"]["turns_finalized"] == 3)
+check("aggregate: manager registered but user id unknown -> offline",
+      (lambda m: (VH.register_local_manager("script", m),
+                  VH.aggregate_agent_status()["script"]["bot_online"]
+                  is False)[1])(_FakeMgr("script", uid=None)))
+VH._LOCAL_MANAGERS.clear()
+os.environ.pop("DISCORD_TOKEN_RESEARCH", None)
+check("refresh_agent_status returns the aggregate dict",
+      set(VH.refresh_agent_status()) == {"research", "script", "voice",
+                                         "visual", "editor", "dm"})
+VH.note_user_activity(111)
+check("note_user_activity records the guild timestamp",
+      VH._LAST_USER_ACTIVITY.get(111, 0) > 0)
+
+# ---------------------------------------------------------------- ambient gating
+_ch_amb = _FakeVCChannel(777, "general", members=[])
+_vc1 = _FakeAgentVC(_ch_amb)
+_vc2 = _FakeAgentVC(_ch_amb)
+_m1 = _FakeMgr("research", uid=101, vcs={111: _vc1})
+_m2 = _FakeMgr("script", uid=102, vcs={111: _vc2})
+VH._LOCAL_MANAGERS.clear()
+VH.register_local_manager("research", _m1)
+VH.register_local_manager("script", _m2)
+VH._LAST_AMBIENT.clear()
+VH._LAST_USER_ACTIVITY.clear()
+VH._AMBIENT_INDEX.clear()
+_gen_calls = []
+
+
+def _fake_gen_amb(prompt, system_prompt="", agent_key=None):
+    _gen_calls.append(agent_key)
+    return (json.dumps({"speaker": "Idea ta shuno!",
+                        "responder": "Darun, cholo kori!"}),
+            "gemini-3.8-flash")
+
+
+_orig_vh_gen = VH.generate_text
+VH.generate_text = _fake_gen_amb
+_asyncio.run(VH.ambient_tick(now=100000.0))
+check("ambient: 2 bots, no human -> one exchange, speaker then responder",
+      _gen_calls == ["research"]
+      and len(_m1.played) == 1 and _m1.played[0][0] == "Idea ta shuno!"
+      and len(_m2.played) == 1 and _m2.played[0][0] == "Darun, cholo kori!"
+      and VH._LAST_AMBIENT.get(111) == 100000.0)
+# Human joins -> ambient stops for that guild.
+_ch_amb.members = [_FakeMember(999)]
+_gen_calls.clear()
+_m1.played.clear()
+_m2.played.clear()
+VH._LAST_AMBIENT.clear()
+_asyncio.run(VH.ambient_tick(now=200000.0))
+check("ambient does NOT run when a human is in the channel",
+      _gen_calls == [] and _m1.played == [] and _m2.played == [])
+_ch_amb.members = []
+# Fewer than 2 bots connected -> nothing.
+VH._LOCAL_MANAGERS.pop("script")
+_gen_calls.clear()
+_asyncio.run(VH.ambient_tick(now=300000.0))
+check("ambient does NOT run with <2 bots connected", _gen_calls == [])
+VH.register_local_manager("script", _m2)
+# Cooldown: last exchange 100s ago (< 600s) -> nothing.
+VH._LAST_AMBIENT[111] = 400000.0 - 100
+_gen_calls.clear()
+_asyncio.run(VH.ambient_tick(now=400000.0))
+check("ambient respects the 10-min cooldown", _gen_calls == [])
+# User activity 60s ago (< 120s) -> nothing; 200s ago -> runs, and the
+# speaker round-robins to the next agent (script this time).
+VH._LAST_AMBIENT.clear()
+VH._LAST_USER_ACTIVITY[111] = 600000.0 - 60
+_gen_calls.clear()
+_asyncio.run(VH.ambient_tick(now=600000.0))
+check("ambient waits 120s after user activity", _gen_calls == [])
+VH._LAST_USER_ACTIVITY[111] = 600000.0 - 200
+_gen_calls.clear()
+_m1.played.clear()
+_m2.played.clear()
+_asyncio.run(VH.ambient_tick(now=600000.0))
+check("ambient runs after 120s of user quiet (speaker round-robins)",
+      _gen_calls == ["script"]
+      and len(_m2.played) == 1 and _m2.played[0][0] == "Idea ta shuno!"
+      and len(_m1.played) == 1 and _m1.played[0][0] == "Darun, cholo kori!")
+# Generation failure -> skipped silently, never raises, nothing plays.
+
+
+def _fake_gen_fail_amb(prompt, system_prompt="", agent_key=None):
+    raise RuntimeError("gemini down")
+
+
+VH.generate_text = _fake_gen_fail_amb
+VH._LAST_AMBIENT.clear()
+VH._LAST_USER_ACTIVITY.clear()
+_m1.played.clear()
+_m2.played.clear()
+_amb_ok = True
+try:
+    _asyncio.run(VH.ambient_tick(now=700000.0))
+except Exception:
+    _amb_ok = False
+check("ambient generation failure skips silently (never raises)",
+      _amb_ok and _m1.played == [] and _m2.played == [])
+VH.generate_text = _orig_vh_gen
+
+# ---------------------------------------------------------------- crosstest
+_guild_ct = _types.SimpleNamespace(id=111)
+_target = _FakeTargetMgr("research", uid=201)
+_voice = _FakeMgr("voice", uid=202)
+
+
+async def _voice_play_ct(guild, text, voice, agent_key=None):
+    _voice.played.append((text, voice, agent_key))
+    _target._frames += 10
+    _target._turns += 1
+    _target._replies += 1
+    return True
+
+
+_voice.play_text = _voice_play_ct
+VH._LOCAL_MANAGERS.clear()
+VH.register_local_manager("research", _target)
+VH.register_local_manager("voice", _voice)
+_res = _asyncio.run(VH.run_crosstest(_guild_ct, max_wait=2.0,
+                                     poll_interval=0.01))
+check("crosstest returns heard+replied when the target answers",
+      _res["heard"] is True and _res["replied"] is True
+      and _res["frames"] == 10 and _res["dave_ok"] == 5
+      and _res["dave_fail"] == 0)
+check("crosstest has the voice agent speak the trigger line",
+      _voice.played and _voice.played[0][0] == "Research Agent, 5 idea dao")
+_target2 = _FakeTargetMgr("research", uid=201)
+_voice2 = _FakeMgr("voice", uid=202)
+VH._LOCAL_MANAGERS.clear()
+VH.register_local_manager("research", _target2)
+VH.register_local_manager("voice", _voice2)
+_res2 = _asyncio.run(VH.run_crosstest(_guild_ct, max_wait=0.2,
+                                      poll_interval=0.01))
+check("crosstest returns heard=False/replied=False when nothing answers",
+      _res2["heard"] is False and _res2["replied"] is False)
+VH._LOCAL_MANAGERS.clear()
+_res3 = _asyncio.run(VH.run_crosstest(_guild_ct, max_wait=0.1,
+                                      poll_interval=0.01))
+check("crosstest never raises with no managers",
+      _res3 == {"heard": False, "replied": False, "frames": 0,
+                "dave_ok": 0, "dave_fail": 0})
+
+# ---------------------------------------------------------------- !crosstest owner-only + !voice section
+
+
+class _FakeCtx:
+    def __init__(self, author_id, owner_id):
+        self.author = _types.SimpleNamespace(id=author_id)
+        self.guild = _types.SimpleNamespace(id=111, owner_id=owner_id)
+        self.sent = []
+
+    async def send(self, content):
+        self.sent.append(content)
+
+
+_ct_calls = []
+_orig_crosstest = VH.run_crosstest
+
+
+async def _fake_crosstest(guild, target_key="research"):
+    _ct_calls.append(guild.id)
+    return {"heard": True, "replied": False, "frames": 3,
+            "dave_ok": 1, "dave_fail": 0}
+
+
+VH.run_crosstest = _fake_crosstest
+_cmd_ct = B.bot.get_command("crosstest")
+check("!crosstest command exists", _cmd_ct is not None)
+_nonowner = _FakeCtx(123, 999)
+_asyncio.run(_cmd_ct.callback(_nonowner))
+check("!crosstest owner-only: non-owner gets the owner message",
+      _ct_calls == []
+      and _nonowner.sent == ["only the server owner can run this"])
+_owner = _FakeCtx(999, 999)
+_asyncio.run(_cmd_ct.callback(_owner))
+check("!crosstest owner-only: owner runs it and gets a report",
+      _ct_calls == [111] and len(_owner.sent) == 2
+      and "Heard" in _owner.sent[1] and "✅" in _owner.sent[1])
+VH.run_crosstest = _orig_crosstest
+
+# !voice appends a per-agent section (fake Aigent manager + registry).
+_fake_aigent_status = {
+    "voice_connected": True, "voice_channel": "general", "listening": True,
+    "audio_frames_received": 10, "turns_finalized": 2,
+    "understand_ok": 2, "understand_failed": 0, "tts_ok": 2,
+    "tts_failed": 0, "replies_spoken": 2, "joins_greeted": 1,
+    "joins_greeted_text": 0, "udp_packets_seen": 50,
+    "udp_last_seen_at": 1000.0, "speaking_events_seen": 3,
+    "receive_silent_speaking": 0, "conn_state": "connected",
+    "socket_reader_alive": True, "voice_ws_latency": 0.05,
+    "dave_protocol_version": 1, "voice_mode": "aead_xchacha20_poly1305",
+    "dave_decrypt_ok": 4, "dave_decrypt_fail": 0, "dave_unknown_ssrc": 0,
+    "dave_classic_ok": 0, "dave_decryptor": True, "reader_error": "",
+    "full_reconnects": 0, "voice_selftest": "ok", "last_voice_error": "",
+    "last_voice_error_at": "",
+}
+
+
+class _FakeAigentMgr:
+    def status(self):
+        return dict(_fake_aigent_status)
+
+
+_orig_get_manager = VC.get_manager
+VC.get_manager = lambda bot=None: _FakeAigentMgr()
+VH._LOCAL_MANAGERS.clear()
+VH.register_local_manager("research", _fmgr)
+_vctx = _FakeCtx(999, 999)
+_asyncio.run(B.bot.get_command("voice").callback(_vctx))
+check("!voice appends a per-agent section",
+      len(_vctx.sent) == 1 and "Agent bots" in _vctx.sent[0]
+      and "Connected: ✅ general" in _vctx.sent[0]
+      and "Research Agent" in _vctx.sent[0] and "42" in _vctx.sent[0])
+VC.get_manager = _orig_get_manager
+
+# ---------------------------------------------------------------- render / env config
+_render_yaml2 = open(os.path.join(_repo, "render.yaml"),
+                     encoding="utf-8").read()
+check("render.yaml lists all six DISCORD_TOKEN_<AGENT> vars",
+      all(v in _render_yaml2 for v in
+          ("DISCORD_TOKEN_RESEARCH", "DISCORD_TOKEN_SCRIPT",
+           "DISCORD_TOKEN_VOICE", "DISCORD_TOKEN_VISUAL",
+           "DISCORD_TOKEN_EDITOR", "DISCORD_TOKEN_DM")))
+_env_example2 = open(os.path.join(_repo, ".env.example"),
+                     encoding="utf-8").read()
+check(".env.example lists all six DISCORD_TOKEN_<AGENT> vars (empty)",
+      all(v + "=" in _env_example2 for v in
+          ("DISCORD_TOKEN_RESEARCH", "DISCORD_TOKEN_SCRIPT",
+           "DISCORD_TOKEN_VOICE", "DISCORD_TOKEN_VISUAL",
+           "DISCORD_TOKEN_EDITOR", "DISCORD_TOKEN_DM")))
+# Leave no test-only env behind.
+for _k, _env in AB.AGENT_TOKEN_ENV.items():
+    os.environ.pop(_env, None)
+VH._LOCAL_MANAGERS.clear()
 
 # ---------------------------------------------------------------- summary
 print(f"\n{passed} passed, {failed} failed")

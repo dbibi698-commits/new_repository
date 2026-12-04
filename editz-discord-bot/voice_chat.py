@@ -62,7 +62,7 @@ except Exception:  # pragma: no cover
 
 from gemini import GeminiError, generate_speech, generate_text, understand_voice
 from keepalive import set_status as set_health_status
-from personas import AGENTS
+from personas import AGENTS, BY_KEY
 from routing import clean_question, detect_agent
 from scheduler import is_schedule_request as _is_schedule
 
@@ -126,6 +126,164 @@ def addresses_bot(transcript):
     if re.search(r"\bhey\s+agent\b", text):
         return True
     return False
+
+
+# ---------------------------------------------------------------- turn hub
+# Part 1 of the 6-bot build: ONE server, ALL agents in General voice.
+# Each agent runs its own bot (own VoiceChat) in the same channel, so
+# turns, greetings and bot-to-bot speech need hub-level coordination
+# in this module — not per-manager state, which each bot has its own
+# copy of. The main (Aigent) manager registers as "aigent" too (see
+# get_manager()); agent bots register under their own key.
+
+_AGENT_MANAGERS = {}   # agent_key ("aigent"/"research"/...) -> VoiceChat
+_TURN_CLAIMS = {}      # guild_id -> (claimed_at_epoch, claimer_key)
+_BOT_TURNS_ALLOWED = {}  # guild_id -> until_epoch (agent bots may speak)
+_BOT_USER_IDS = set()  # discord user ids of the agent bots
+_BOT_USER_BY_KEY = {}  # agent_key -> discord user id
+_GREET_COOLDOWNS = {}  # (guild_id, user_id) -> epoch of last greeting
+_HANDSHAKE_PATCHED = False
+
+
+def register_manager(agent_key, manager):
+    """Register a VoiceChat manager under its agent key (hub-level)."""
+    _AGENT_MANAGERS[agent_key] = manager
+
+
+def get_agent_manager(key):
+    """The VoiceChat registered for `key`, or None."""
+    return _AGENT_MANAGERS.get(key)
+
+
+def all_managers():
+    """A copy of the registered managers (agent_key -> VoiceChat)."""
+    return dict(_AGENT_MANAGERS)
+
+
+def set_bot_turns_allowed(guild_id, seconds):
+    """Open the bot-turn window in `guild_id` for `seconds` seconds."""
+    _BOT_TURNS_ALLOWED[guild_id] = time.time() + float(seconds)
+
+
+def bot_turns_allowed(guild_id):
+    """True while the bot-turn window is open in `guild_id`."""
+    return time.time() < _BOT_TURNS_ALLOWED.get(guild_id, 0)
+
+
+def register_bot_user(agent_key, user_id):
+    """Remember a bot account's discord user id (for the turn gate)."""
+    _BOT_USER_IDS.add(user_id)
+    _BOT_USER_BY_KEY[agent_key] = user_id
+
+
+def install_dave_handshake_patch():
+    """Complete the DAVE handshake discord.py starts but never finishes.
+
+    ROOT CAUSE (proven live 2026-12-04): discord.py 2.7.1's voice
+    gateway processes DAVE welcome/commit (MLS_WELCOME op 30 /
+    MLS_ANNOUNCE_COMMIT_TRANSITION op 29 -> process_welcome /
+    process_commit, then send_transition_ready op 23) but NEVER calls
+    dave_session.prepare_transition() or execute_transition(). In
+    davey 0.2.0, is_ready is set True ONLY inside update_ratchets(),
+    called ONLY by prepare_transition(); decrypt() looks up
+    self.decryptors[user_id], populated ONLY by update_ratchets(). So
+    the session stayed not-ready forever: outbound sent unencrypted
+    (user hears nothing) and inbound decrypt failed (137 fails).
+
+    The fix wraps two discord.py methods (idempotent, module-level
+    flag; safe to call repeatedly):
+    - DiscordVoiceWebSocket.send_transition_ready: BEFORE the original
+      sends op 23, call session.prepare_transition(transition_id,
+      protocol_version) — the ratchets must exist before the server
+      treats the transition as ready.
+    - VoiceConnectionState._execute_transition: AFTER the original
+      (which pops the pending transition and sets the new protocol
+      version), call session.execute_transition(transition_id); if it
+      returns False, prepare first, then execute again.
+    Every session call is wrapped in try/except and NEVER raises — a
+    failed prepare/execute must never break the voice websocket.
+    Returns True when the patch is installed (or already was).
+    """
+    global _HANDSHAKE_PATCHED
+    if _HANDSHAKE_PATCHED:
+        return True
+    try:
+        from discord.gateway import DiscordVoiceWebSocket as _DVWS
+        from discord.voice_state import VoiceConnectionState as _VCS
+    except Exception as exc:
+        print(f"[voice] dave handshake patch unavailable: {exc}")
+        return False
+    orig_send_ready = getattr(_DVWS, "send_transition_ready", None)
+    orig_execute = getattr(_VCS, "_execute_transition", None)
+    if orig_send_ready is None or orig_execute is None:
+        print("[voice] dave handshake patch: discord.py methods missing")
+        return False
+    if (getattr(orig_send_ready, "_dave_handshake_wrapped", False)
+            and getattr(orig_execute, "_dave_handshake_wrapped", False)):
+        _HANDSHAKE_PATCHED = True
+        return True
+
+    async def send_transition_ready(self, transition_id):
+        try:
+            conn = getattr(self, "_connection", None)
+            session = (getattr(conn, "dave_session", None)
+                       if conn is not None else None)
+            version = 0
+            if conn is not None:
+                try:
+                    version = int(
+                        getattr(conn, "dave_protocol_version", 0) or 0)
+                except Exception:
+                    version = 0
+            if session is not None and version > 0:
+                try:
+                    session.prepare_transition(transition_id, version)
+                    print(f"[voice] dave prepare_transition("
+                          f"{transition_id}, v{version}) before "
+                          f"transition-ready")
+                except Exception as exc:
+                    print(f"[voice] dave prepare_transition failed: {exc}")
+        except Exception as exc:
+            print(f"[voice] dave handshake (send_transition_ready) "
+                  f"error: {exc}")
+        await orig_send_ready(self, transition_id)
+
+    async def _execute_transition(self, transition_id):
+        await orig_execute(self, transition_id)
+        try:
+            session = getattr(self, "dave_session", None)
+            try:
+                version = int(
+                    getattr(self, "dave_protocol_version", 0) or 0)
+            except Exception:
+                version = 0
+            if session is None or version <= 0:
+                return
+            try:
+                ok = session.execute_transition(transition_id)
+            except Exception as exc:
+                print(f"[voice] dave execute_transition failed: {exc}")
+                return
+            if ok is False:
+                try:
+                    session.prepare_transition(transition_id, version)
+                    session.execute_transition(transition_id)
+                    print(f"[voice] dave prepare+execute retry for "
+                          f"transition {transition_id}")
+                except Exception as exc:
+                    print(f"[voice] dave prepare+execute retry failed: "
+                          f"{exc}")
+        except Exception as exc:
+            print(f"[voice] dave handshake (_execute_transition) "
+                  f"error: {exc}")
+
+    send_transition_ready._dave_handshake_wrapped = True
+    _execute_transition._dave_handshake_wrapped = True
+    _DVWS.send_transition_ready = send_transition_ready
+    _VCS._execute_transition = _execute_transition
+    _HANDSHAKE_PATCHED = True
+    print("[voice] dave handshake patch installed")
+    return True
 
 
 # /health counter fields with their zero values (also used when the
@@ -654,8 +812,13 @@ def _caps():
 class VoiceChat:
     """Joins General voice, listens, and speaks like a human."""
 
-    def __init__(self, bot):
+    def __init__(self, bot, agent_key=None):
         self.bot = bot
+        # agent_key None = Aigent (the main manager: all agents, greets,
+        # rotation). Set (research/script/voice/visual/editor/dm) = an
+        # agent-bound manager: only that agent's ack clip, no rotation,
+        # no greet-on-restart (Aigent's manager greets instead).
+        self.agent_key = agent_key
         self._vcs = {}          # guild_id -> VoiceRecvClient
         self._sinks = {}        # guild_id -> ListenSink
         self._queue = asyncio.Queue(maxsize=MAX_QUEUE)
@@ -694,6 +857,7 @@ class VoiceChat:
         self._connected_since = {}  # guild_id -> epoch of last connect
         self._udp_keepalive_counter = {}  # guild_id -> int
         self._udp_keepalive_task = None
+        self._last_dave_reconcile = {}  # guild_id -> epoch of last attempt
 
     # -- counters ----------------------------------------------------
     def _bump(self, name, amount=1):
@@ -757,7 +921,10 @@ class VoiceChat:
         snap = {"conn_state": None, "socket_reader_alive": None,
                 "voice_ws_latency": None, "dave_protocol_version": 0,
                 "voice_mode": None, "reader_error": "",
-                "reader_active": None, "dave_decryptor": None}
+                "reader_active": None, "dave_decryptor": None,
+                "dave_session_ready": None, "dave_session_status": None,
+                "dave_epoch": None, "dave_pending_transitions": [],
+                "dave_last_error": ""}
         try:
             conn = getattr(vc, "_connection", None)
             if conn is not None:
@@ -777,6 +944,39 @@ class VoiceChat:
                 mode = getattr(conn, "mode", None)
                 if mode is not None and str(mode) != "MISSING":
                     snap["voice_mode"] = str(mode)
+                # DAVE session truth: ready only after the handshake
+                # (prepare_transition) ran; pending transitions are the
+                # ones the gateway announced but we have not executed.
+                try:
+                    pending = getattr(conn, "dave_pending_transitions",
+                                      None)
+                    if pending:
+                        snap["dave_pending_transitions"] = sorted(
+                            int(k) for k in pending.keys())
+                except Exception:
+                    pass
+                try:
+                    session = getattr(conn, "dave_session", None)
+                    if session is not None:
+                        try:
+                            ready = getattr(session, "ready", None)
+                            snap["dave_session_ready"] = (
+                                bool(ready) if ready is not None else None)
+                        except Exception:
+                            pass
+                        try:
+                            snap["dave_session_status"] = str(
+                                session.status)
+                        except Exception:
+                            pass
+                        try:
+                            epoch = getattr(session, "epoch", None)
+                            snap["dave_epoch"] = (
+                                int(epoch) if epoch is not None else None)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
         except Exception:
             pass
         try:
@@ -796,6 +996,13 @@ class VoiceChat:
                 snap["dave_decryptor"] = isinstance(
                     getattr(reader, "decryptor", None),
                     DaveAwareDecryptor)
+                decryptor = getattr(reader, "decryptor", None)
+                if isinstance(decryptor, DaveAwareDecryptor):
+                    try:
+                        snap["dave_last_error"] = (
+                            decryptor.last_error or "")
+                    except Exception:
+                        pass
         except Exception:
             pass
         return snap
@@ -938,7 +1145,10 @@ class VoiceChat:
         out.update({"conn_state": None, "socket_reader_alive": None,
                     "voice_ws_latency": None, "dave_protocol_version": 0,
                     "voice_mode": None, "reader_error": "",
-                    "reader_active": None, "dave_decryptor": None})
+                    "reader_active": None, "dave_decryptor": None,
+                    "dave_session_ready": None, "dave_session_status": None,
+                    "dave_epoch": None, "dave_pending_transitions": [],
+                    "dave_last_error": ""})
         return out
 
     def _push_status(self):
@@ -951,6 +1161,7 @@ class VoiceChat:
     # -- startup -----------------------------------------------------
     async def start(self):
         """Join General voice in every guild + start background tasks."""
+        install_dave_handshake_patch()
         if not voice_enabled():
             print("[voice] voice disabled (VOICE_ENABLED=0)")
             return
@@ -1041,6 +1252,9 @@ class VoiceChat:
     def _gen_ack_clips_sync(self):
         clips = {}
         for agent in AGENTS:
+            if (self.agent_key is not None
+                    and agent.key != self.agent_key):
+                continue  # agent-bound: only this agent's clip
             if agent.key in self._ack_clips:
                 continue  # already cached — never burn a TTS call twice
             audio = self._tts_sync(agent.ack, agent.voice,
@@ -1070,7 +1284,12 @@ class VoiceChat:
 
         Only ONE agent greets per join, each in its own voice — the
         rotation makes the greeting feel different every time.
+        An agent-bound manager always greets as its own agent.
         """
+        if self.agent_key is not None:
+            agent = BY_KEY.get(self.agent_key)
+            if agent is not None:
+                return agent
         idx = self._greet_index.get(guild_id, 0)
         agent = AGENTS[idx % len(AGENTS)]
         self._greet_index[guild_id] = idx + 1
@@ -1081,13 +1300,20 @@ class VoiceChat:
 
         Stops greeting spam when someone's connection flaps (join/leave
         repeatedly). Returns True only when this join gets a greeting.
+        The hub-level cooldown (_GREET_COOLDOWNS) is checked FIRST so
+        different managers (Aigent + agent bots) never greet the same
+        user separately; the per-manager dict is kept as well.
         """
         now = now if now is not None else time.time()
         key = (guild_id, user_id)
+        hub_last = _GREET_COOLDOWNS.get(key, 0)
+        if now - hub_last < GREET_COOLDOWN_SECONDS:
+            return False
         last = self._last_greet.get(key, 0)
         if now - last < GREET_COOLDOWN_SECONDS:
             return False
         self._last_greet[key] = now
+        _GREET_COOLDOWNS[key] = now
         return True
 
     # -- self-test ---------------------------------------------------
@@ -1315,7 +1541,11 @@ class VoiceChat:
         already sitting in General voice, their join event happened
         before the bot was there — without this they would never get a
         greeting. At most 3 members, cooldown respected.
+        Agent-bound managers never greet on restart — Aigent's manager
+        greets; agent bots must not each greet on restart.
         """
+        if self.agent_key is not None:
+            return
         try:
             vc = self._vcs.get(guild.id)
             if vc is None or vc.channel is None:
@@ -1526,6 +1756,85 @@ class VoiceChat:
             await self._full_reconnect(
                 guild, "voice websocket heartbeat dead")
             return
+        # 5. DAVE handshake reconciler: a session that never became
+        # ready means inbound decrypt fails and outbound goes out
+        # unencrypted. Only runs when connected (all checks above
+        # passed); never raises.
+        try:
+            self._reconcile_dave_session(guild)
+        except Exception as exc:
+            print(f"[voice] dave reconcile error: {exc}")
+
+    def _reconcile_dave_session(self, guild):
+        """Retry a stuck DAVE handshake (watchdog safety net).
+
+        If the connection has a DAVE session (protocol_version > 0)
+        that is NOT ready: prepare every pending transition; if there
+        is none pending but the session has an established group
+        (epoch is not None), prepare transition 0 as a last resort.
+        Rate-limited to one attempt per guild per 30s. Logs every
+        action. Never raises.
+        """
+        try:
+            now = time.time()
+            vc = self._vcs.get(guild.id)
+            if vc is None:
+                return
+            conn = getattr(vc, "_connection", None)
+            if conn is None:
+                return
+            session = getattr(conn, "dave_session", None)
+            if session is None:
+                return
+            try:
+                version = int(
+                    getattr(conn, "dave_protocol_version", 0) or 0)
+            except Exception:
+                return
+            if version <= 0:
+                return
+            try:
+                if getattr(session, "ready", False):
+                    return
+            except Exception:
+                return
+            try:
+                pending = getattr(conn, "dave_pending_transitions", None)
+                tids = sorted(int(k) for k in pending.keys()) \
+                    if pending else []
+            except Exception:
+                tids = []
+            try:
+                established = getattr(session, "epoch", None) is not None
+            except Exception:
+                established = False
+            if not tids and not established:
+                return
+            last = self._last_dave_reconcile.get(guild.id, 0)
+            if now - last < 30:
+                return
+            self._last_dave_reconcile[guild.id] = now
+            if tids:
+                for tid in tids:
+                    try:
+                        session.prepare_transition(tid, version)
+                        print(f"[voice] dave reconcile: "
+                              f"prepare_transition({tid}, v{version}) "
+                              f"in {guild.name}")
+                    except Exception as exc:
+                        print(f"[voice] dave reconcile prepare({tid}) "
+                              f"failed: {exc}")
+            else:
+                try:
+                    session.prepare_transition(0, version)
+                    print(f"[voice] dave reconcile: last-resort "
+                          f"prepare_transition(0, v{version}) "
+                          f"in {guild.name}")
+                except Exception as exc:
+                    print(f"[voice] dave reconcile prepare(0) "
+                          f"failed: {exc}")
+        except Exception as exc:
+            print(f"[voice] dave reconcile error: {exc}")
 
     async def _full_reconnect(self, guild, reason):
         """Drop the voice client entirely and join fresh.
@@ -1634,6 +1943,27 @@ class VoiceChat:
             finally:
                 self._queue.task_done()
 
+    def _claim_turn(self, guild_id, now=None):
+        """Claim this guild's turn for this manager (hub-level, 3s).
+
+        First manager to claim a turn owns it; a claim by another
+        manager inside 3.0s loses. The claiming manager itself may
+        re-claim (retries / sequential turns). Returns True when this
+        manager owns the turn. Never raises.
+        """
+        try:
+            now = now if now is not None else time.time()
+            key = getattr(self, "agent_key", None) or "aigent"
+            prev = _TURN_CLAIMS.get(guild_id)
+            if prev is not None:
+                claimed_at, claimer = prev
+                if now - claimed_at < 3.0 and claimer != key:
+                    return False
+            _TURN_CLAIMS[guild_id] = (now, key)
+            return True
+        except Exception:
+            return True
+
     async def _process_turn(self, guild_id, user_id, wav_bytes):
         """One spoken turn: ears -> route -> ack -> reply -> speak.
 
@@ -1651,7 +1981,17 @@ class VoiceChat:
         if guild is None:
             return
         member = guild.get_member(user_id)
-        if member is None or member.bot:
+        if member is None:
+            return
+        # Bot authors (agent bots talking among themselves) are dropped
+        # UNLESS the bot-turn window is open AND this id is a known
+        # agent bot — otherwise one bot's speech would loop the others.
+        if member.bot and not (bot_turns_allowed(guild_id)
+                               and user_id in _BOT_USER_IDS):
+            return
+        # Turn claim (hub-level): only the claiming manager processes
+        # this turn — the other five managers drop it silently.
+        if not self._claim_turn(guild_id):
             return
         try:
             transcript, gemini_agent = await asyncio.to_thread(
@@ -1699,15 +2039,38 @@ class VoiceChat:
                 # The user called the BOT by name ("Aigent") — the old
                 # rule stayed silent here because no AGENT was named,
                 # which is exactly "called by name, no reply". Never
-                # silence: greet + ask which agent they want.
+                # silence: greet + ask which agent they want. The
+                # Voice Agent's manager answers when it exists.
                 print(f"[voice] heard {member.display_name}: "
                       f"'{transcript[:80]}' -> bot itself (Aigent)")
-                await self._answer_as_bot(guild, member)
+                voice_mgr = get_agent_manager("voice")
+                if voice_mgr is not None and voice_mgr is not self:
+                    await voice_mgr._answer_as_bot(guild, member)
+                else:
+                    await self._answer_as_bot(guild, member)
                 return
             # Nobody called an agent by name — stay silent, do not butt in.
             print(f"[voice] heard {member.display_name}: "
                   f"'{transcript[:80]}' — no agent called, staying silent")
             return
+        # Routing handoff: the called agent's own manager answers (its
+        # own voice + key). Scheduling stays on the claiming manager
+        # (handled above; it is agent-agnostic).
+        target = get_agent_manager(agent.key)
+        if target is not None and target is not self:
+            await target._respond_to_turn(guild, member, transcript, agent)
+            return
+        await self._respond_to_turn(guild, member, transcript, agent)
+
+    async def _respond_to_turn(self, guild, member, transcript, agent):
+        """Ack + reply + full work for one routed turn.
+
+        Extracted from _process_turn: instant ack in the called
+        agent's own voice (cached clip), reply generated with THAT
+        agent's OWN key and spoken in THAT agent's own voice, and the
+        FULL work product posted to the agents text channel in the
+        background when the turn asked for real work.
+        """
         print(f"[voice] heard {member.display_name}: '{transcript[:80]}' "
               f"-> {agent.name}")
         work_kind = _needs_full_work(transcript)
@@ -2042,6 +2405,7 @@ def get_manager(bot=None):
     global _manager
     if _manager is None and bot is not None:
         _manager = VoiceChat(bot)
+        register_manager("aigent", _manager)
     return _manager
 
 
@@ -2061,6 +2425,9 @@ def status():
         out.update(_ZERO_COUNTERS)
         out.update({"conn_state": None, "socket_reader_alive": None,
                     "voice_ws_latency": None, "dave_protocol_version": 0,
-                    "voice_mode": None, "reader_active": None})
+                    "voice_mode": None, "reader_active": None,
+                    "dave_session_ready": None, "dave_session_status": None,
+                    "dave_epoch": None, "dave_pending_transitions": [],
+                    "dave_last_error": ""})
         return out
     return _manager.status()

@@ -64,6 +64,7 @@ from routing import (CAPTION_BRIEF, MUSIC_BRIEF, REEL_CHAIN, VIRAL_BRIEF,
 import scheduler
 import social
 import voice_chat
+import voice_hub
 
 # ---------------------------------------------------------------- config
 
@@ -353,6 +354,10 @@ async def on_voice_state_update(member, before, after):
     # Only a fresh JOIN (was in no voice channel, now in one).
     if before.channel is None and after.channel is not None:
         print(f"[voice-join] {member} joined voice #{after.channel.name}")
+        try:
+            voice_hub.note_user_activity(member.guild.id)
+        except Exception:
+            pass
         manager = voice_chat.get_manager(bot)
         if manager is not None:
             # Live counter: every join event is observable in /health.
@@ -362,12 +367,32 @@ async def on_voice_state_update(member, before, after):
         # is sitting in, and at most once per user per 10 minutes (no
         # spam on connection flaps). ONE agent greets, rotating, in its
         # OWN voice — the bot stays in General voice, never chases.
-        # On failure greet_voice_member posts the greeting as TEXT —
+        # The greeting goes through the PICKED agent's OWN manager (its
+        # own bot, its own voice); when that manager is missing or not
+        # in this channel, the Aigent manager greets as today. On
+        # failure greet_voice_member posts the greeting as TEXT —
         # the bot never stays silent on a join.
         try:
             if manager is not None:
-                await manager.greet_voice_member(
-                    member.guild, member, after.channel)
+                picked = manager.pick_greet_agent(member.guild.id)
+                target_mgr = voice_hub.get_manager_for(picked.key)
+                use_target = False
+                if target_mgr is not None:
+                    is_in = getattr(target_mgr, "is_in_channel", None)
+                    if callable(is_in):
+                        try:
+                            use_target = bool(is_in(
+                                member.guild, after.channel))
+                        except Exception:
+                            use_target = False
+                    else:
+                        use_target = True
+                if use_target:
+                    await target_mgr.greet_voice_member(
+                        member.guild, member, after.channel)
+                else:
+                    await manager.greet_voice_member(
+                        member.guild, member, after.channel)
         except Exception as exc:
             print(f"[voice-greet] error: {exc}")
 
@@ -555,7 +580,47 @@ async def cmd_voice(ctx):
     if err:
         lines.append(f"• Last error: {err} "
                      f"({st.get('last_voice_error_at', '')})")
+    # Per-agent bots (multi-client): one line per agent, same counters.
+    try:
+        agents_st = voice_hub.aggregate_agent_status()
+        lines.append("")
+        lines.append("🤖 **Agent bots:**")
+        for agent in AGENTS:
+            st_a = agents_st.get(agent.key, {})
+            mark = "✅" if st_a.get("voice_connected") else "❌"
+            ch = st_a.get("voice_channel") or "—"
+            lines.append(
+                f"• {agent.name}: {mark} {ch} | frames "
+                f"{st_a.get('audio_frames_received', 0)} | DAVE ✅ "
+                f"{st_a.get('dave_decrypt_ok', 0)} / ❌ "
+                f"{st_a.get('dave_decrypt_fail', 0)} | turns "
+                f"{st_a.get('turns_finalized', 0)}")
+    except Exception as exc:
+        lines.append(f"• Agent bots status pawa gelo na ({exc}).")
     await ctx.send("\n".join(lines))
+
+
+@bot.command(name="crosstest")
+async def cmd_crosstest(ctx):
+    """Live cross-bot hearing test (server owner only).
+
+    The Voice Agent speaks "Research Agent, 5 idea dao" in voice;
+    the Research Agent's own bot should hear it and reply by voice.
+    Reports whether it was heard and whether it replied, with the
+    live frame / DAVE counters as proof.
+    """
+    if ctx.guild is None or ctx.author.id != ctx.guild.owner_id:
+        await ctx.send("only the server owner can run this")
+        return
+    await ctx.send("🔁 Crosstest cholche — Voice Agent bolche, "
+                   "Research Agent shunche kina dekhchi… ⏳")
+    result = await voice_hub.run_crosstest(ctx.guild)
+    await ctx.send(
+        "🔁 **Crosstest result:**\n"
+        f"• Heard: {'✅' if result.get('heard') else '❌'}\n"
+        f"• Replied: {'✅' if result.get('replied') else '❌'}\n"
+        f"• Frames: {result.get('frames', 0)} | DAVE ✅ "
+        f"{result.get('dave_ok', 0)} / ❌ {result.get('dave_fail', 0)}")
 
 
 @bot.command(name="help")
@@ -583,6 +648,8 @@ async def cmd_help(ctx):
         "`!schedule list` — pending schedules\n"
         "`!schedule cancel <id>` — cancel koro\n"
         "`!greet` — team greeting abar\n"
+        "`!crosstest` — Voice Agent Research Agent-ke voice-e dakle se "
+        "shune kina test (server owner only)\n"
         "`!help` — ei help-ta\n\n"
         "Upload-e sudhu confirm-er porei hoy — video attach kore "
         "`!upload youtube <title>` likho, package dekhe "
@@ -888,9 +955,12 @@ if __name__ == "__main__":
             "discord.com/developers-e giye bot banao, token copy koro, "
             "ar env var DISCORD_TOKEN-e boshao (README.md dekho)."
         )
-    start_keepalive()  # HTTP health endpoint for Render / UptimeRobot
     try:
-        bot.run(TOKEN)
+        # Multi-client runner: Aigent + one bot per agent (agents_bot).
+        # Lazy import so `python bot.py` does not re-import this module.
+        # run_all() starts keepalive itself.
+        from agents_bot import run_all
+        asyncio.run(run_all(bot, probe=_probe_privileged_intents))
     except discord.PrivilegedIntentsRequired:
         # Genuine error state, NOT masked: log clearly, then exit.
         print("[intents] LOGIN FAILED: privileged intents requested but NOT "

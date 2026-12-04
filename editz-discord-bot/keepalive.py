@@ -57,7 +57,14 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "conn_state": None, "socket_reader_alive": None,
            "voice_ws_latency": None, "dave_protocol_version": 0,
            "voice_mode": None, "reader_active": None,
-           "dave_decryptor": None}
+           "dave_decryptor": None,
+           # DAVE session truth (voice_chat _conn_snapshot).
+           "dave_session_ready": None, "dave_session_status": None,
+           "dave_epoch": None, "dave_pending_transitions": [],
+           "dave_last_error": "",
+           # Per-agent bots (voice_hub aggregate_agent_status): one
+           # entry per agent key with token/voice/counter truth.
+           "agents": {}}
 _status_lock = threading.Lock()
 
 # Public files for Instagram uploads: Instagram's API only accepts a

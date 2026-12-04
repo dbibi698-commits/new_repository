@@ -14,6 +14,23 @@ services:
     envVars:
       - key: DISCORD_TOKEN
         sync: false
+      # One Discord bot token per agent (multi-client voice): each
+      # agent runs as its OWN bot in General voice. Only
+      # DISCORD_TOKEN_RESEARCH exists yet — the other five land as
+      # their bot apps are created. An agent whose token is missing
+      # simply stays off; Aigent keeps working.
+      - key: DISCORD_TOKEN_RESEARCH
+        sync: false
+      - key: DISCORD_TOKEN_SCRIPT
+        sync: false
+      - key: DISCORD_TOKEN_VOICE
+        sync: false
+      - key: DISCORD_TOKEN_VISUAL
+        sync: false
+      - key: DISCORD_TOKEN_EDITOR
+        sync: false
+      - key: DISCORD_TOKEN_DM
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       # One key per agent (separate brain per agent). Each falls back to

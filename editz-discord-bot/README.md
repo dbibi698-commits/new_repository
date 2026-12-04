@@ -16,6 +16,28 @@ jay tar NIJER webhook diye — tai channel-e prottek agent-er alada naam +
 avatar dekhay. (6-ta alada bot banano jeto, kintu 6-ta token + 6-ta app
 manage kora user-er jonno jhamela — tai ei 1-bot + 6-webhook design.)
 
+## Six agent bots (multi-client)
+
+Text-er jonno Aigent-i main bot thakbe. Tar pashe prottek agent-er NIJER
+Discord bot account ache (6-ta alada token): prottek agent voice-e NIJER
+tile niye boshe, NIJER voice-e bole, ar onno agent-er kotha shune uttor
+dey. Ekjon agent arekjon-ke voice-e dakte pare — `!crosstest` diye test
+koro (server owner only).
+
+- Token: `DISCORD_TOKEN_RESEARCH`, `DISCORD_TOKEN_SCRIPT`,
+  `DISCORD_TOKEN_VOICE`, `DISCORD_TOKEN_VISUAL`, `DISCORD_TOKEN_EDITOR`,
+  `DISCORD_TOKEN_DM` (Render env vars, `render.yaml` + `.env.example` dekho).
+  Token banate Step 2-er moto kore prottek agent-er jonno alada bot app
+  banao (naam: Research Agent, Script Agent, …) — intents + invite
+  ek-i rokom.
+- Token na thakle oi agent-er voice bot off thake — Aigent ar baki agents
+  choltei thake; token boshalei se online hoye jay.
+- Agent-ra manush na thakle nijeder modhye majhe-majhe kotha bole
+  (ambient talk, 10 min-er beshi gap-e, 2 min user-quiet-er pore) —
+  manush voice-e dhuklei thambe, ar join greeting nebe.
+- 24h best-effort: Render free + UptimeRobot-ei cholbe; Render restart
+  hole bot 1–2 min offline theke nije theke fire ashe.
+
 ---
 
 ## Tumi ja korbe (5-ta step, ~10 min)
@@ -138,15 +160,14 @@ long-lived (revoke na korle).
 
 ## Honest limits (age theke jene rakho)
 
-- **Voice (General voice, 24/7):** bot General voice channel-e boshe
-  shone + bole — pip-only audio (imageio-ffmpeg + build_opus.py theke
-  libopus, apt-get lagena). **Discord-er niyom: 1-ta bot-i voice-e dhukte
-  pare** — 6 agents alada kore voice-e dhukte pare na; 1-ta bot-i prottek
-  agent-er NIJER voice-e (Kore/Aoede/Sulafat/Leda/Callirrhoe/Zephyr)
+- **Voice (General voice, 24/7):** Aigent + 6 agent bots — protteke NIJER
+  bot account niye General voice channel-e boshe, shone + bole — pip-only
+  audio (imageio-ffmpeg + build_opus.py theke libopus, apt-get lagena).
+  Prottek agent NIJER voice-e (Kore/Aoede/Sulafat/Leda/Callirrhoe/Zephyr)
   bole. Voice-e bolle choto summary shonabe, ar asol kaj-ta (idea/script/
   prompt/plan/DM setup) text channel-e pathabe. `/health`-e
   `opus_loaded` + `ffmpeg` + `voice_selftest` dekhe voice-er obostha
-  check kora jay.
+  check kora jay; `!voice`-e prottek agent bot-er status-o dekhay.
 - **24h online = host-er upor:** Render free + UptimeRobot-e bot jagiye
   thake; Render kokhono restart korle bot 1–2 min-er jonno offline jete
   pare, tarpor nije theke abar online hoy. 100% guarantee chaile Render
@@ -170,7 +191,7 @@ long-lived (revoke na korle).
   porei hoy.
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
-- **Per-agent alada account noy:** 6 agents 1-ta bot-er webhook diye ashe —
-  channel-e naam/avatar alada dekhay, kintu Discord-er member list-e 1-tai
-  bot dekhabe (6-ta noy). 6-ta asol bot account chaile 6-ta token lagbe —
-  chaile pore oi version-o banano jabe.
+- **Per-agent alada account:** ekhon 6 agents-er NIJER Discord bot
+  account ache (6-ta token, "Six agent bots" section dekho) — channel-e
+  naam/avatar alada, ar voice-e 6-ta alada tile dekhabe. Text reply ekhono
+  Aigent-er webhook diye ashe.
