@@ -231,8 +231,8 @@ long-lived (revoke na korle).
   project-e, tai free-tier TTS quota sesh hole 3-ta model-i ek sathe
   429 dey — tokhon bot Edge TTS (Microsoft, free, key lage na) diye
   bole, prottek agent NIJER Indian neural voice-e (Research=Neerja
-  en-IN, Script=Swara hi-IN, Voice=Tanishaa bn-IN, Visual=Kavya
-  hi-IN, Editor=Nabanita bn-BD, DM=Aarohi mr-IN — sob neural, manush-er
+  en-IN, Script=Swara hi-IN, Voice=Tanishaa bn-IN, Visual=Sonia
+  en-GB, Editor=Nabanita bn-BD, DM=Aarohi mr-IN — sob neural, manush-er
   moto shonay). Gemini quota fire ele bot nije theke Gemini-te fire
   jay. `/health`-e `tts_engine` dekhay kon engine-e bolche, ar
   `last_voice_error`-e kon model/key 429 diyeche lekha thake.

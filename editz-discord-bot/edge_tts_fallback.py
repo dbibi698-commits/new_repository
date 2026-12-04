@@ -56,7 +56,11 @@ EDGE_VOICE_BY_AGENT = {
     "research": "en-IN-NeerjaNeural",   # Kore
     "script": "hi-IN-SwaraNeural",      # Aoede
     "voice": "bn-IN-TanishaaNeural",    # Sulafat
-    "visual": "hi-IN-KavyaNeural",      # Leda
+    "visual": "en-GB-SoniaNeural",      # Leda — was hi-IN-KavyaNeural:
+    # Kavya failed twice live (ConnectionClosedBeforeAudio) while the
+    # other five Edge voices worked, so it is not on the Edge
+    # read-aloud endpoint even though it is in Microsoft's list.
+    # Sonia is a standard Edge voice, proven on the endpoint.
     "editor": "bn-BD-NabanitaNeural",   # Callirrhoe
     "dm": "mr-IN-AarohiNeural",         # Zephyr
 }

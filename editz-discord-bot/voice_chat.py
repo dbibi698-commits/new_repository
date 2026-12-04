@@ -950,6 +950,14 @@ class VoiceChat:
         self._watchdog_task = None
         self._finalize_task = None
         self._speak_lock = asyncio.Lock()
+        # Serialises channel.connect() for this manager: two
+        # concurrent ensure_connected calls (watchdog + a join/greet
+        # path, or a full-reconnect racing the watchdog) both saw
+        # "no client" and both called connect() — the second raised
+        # "Already connected to a voice channel" from discord.py's
+        # voice-client cache (live: Voice Agent, 2026-12-04). The
+        # lock makes the check-then-connect atomic per manager.
+        self._connect_lock = asyncio.Lock()
         self._deaf_until = 0.0
         self._rejoin_pending = set()  # guild_ids with a rejoin scheduled
         self._opus_ok = None
@@ -1733,7 +1741,16 @@ class VoiceChat:
         return None
 
     async def ensure_connected(self, guild):
-        """Connect to the guild's General voice + start listening."""
+        """Connect to the guild's General voice + start listening.
+
+        Serialised by _connect_lock: without it, two concurrent
+        callers both see "no client" and both call channel.connect(),
+        and the second raises "Already connected to a voice channel".
+        """
+        async with self._connect_lock:
+            return await self._ensure_connected_inner(guild)
+
+    async def _ensure_connected_inner(self, guild):
         if not voice_enabled():
             return None
         vc = self._vcs.get(guild.id)
@@ -1786,6 +1803,10 @@ class VoiceChat:
             return None
         self._vcs[guild.id] = vc
         self._connected_since[guild.id] = time.time()
+        # A successful join proves the stale join/reconnect errors
+        # wrong — clear them so /health stops showing "voice join
+        # failed: Already connected" while the bot IS connected.
+        self._clear_error("voice join failed", "full reconnect")
         self._ensure_listening(guild, vc)
         self._attach_udp_probe(guild, vc)
         try:

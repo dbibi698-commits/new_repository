@@ -2752,6 +2752,46 @@ _fr_mgr._sinks[111] = _FakeSinkFrames(3)
 check("_frames_total sums kept + live sink frames",
       _fr_mgr._frames_total() == 10)
 
+# Concurrent ensure_connected calls serialize (live 2026-12-04: Voice
+# Agent "voice join failed: Already connected to a voice channel" —
+# the watchdog and a join/greet path both saw "no client" and both
+# called channel.connect(); the second hit discord.py's voice-client
+# cache). With the lock, the second call waits, then finds the first
+# call's client already connected and never calls connect() again.
+class _FakeJoinChannel:
+    def __init__(self):
+        self.name = "General"
+        self.connect_calls = 0
+
+    async def connect(self, cls=None, timeout=None, reconnect=None):
+        self.connect_calls += 1
+        await _asyncio.sleep(0.05)  # force overlap without the lock
+        return _FakeVC2(_ch, connected=True)
+
+
+_conn_mgr = VC.VoiceChat(_fbot)
+_join_ch = _FakeJoinChannel()
+_conn_mgr.find_voice_channel = lambda guild: _join_ch
+_conn_mgr._ensure_listening = lambda guild, vc: True
+_conn_mgr._attach_udp_probe = lambda guild, vc: None
+_conn_mgr._conn_snapshot = lambda vc: {
+    "dave_protocol_version": 1, "voice_mode": "x",
+    "voice_ws_latency": 0.05}
+_conn_mgr._set_error("voice join failed: Already connected to a voice "
+                     "channel.")
+
+
+async def _two_connects():
+    await _asyncio.gather(_conn_mgr.ensure_connected(_guild),
+                          _conn_mgr.ensure_connected(_guild))
+
+
+_asyncio.run(_two_connects())
+check("concurrent ensure_connected calls connect exactly once",
+      _join_ch.connect_calls == 1 and 111 in _conn_mgr._vcs)
+check("successful join clears the stale join-failure error",
+      _conn_mgr._counters["last_voice_error"] == "")
+
 # Startup refresh-then-tone: the tone plays only AFTER the refresh,
 # so it is the cross-bot hearing proof instead of the traffic that
 # fails (live: tones at connect failed 30x before any refresh ran).
