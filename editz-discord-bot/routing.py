@@ -120,9 +120,45 @@ def agents_list_text():
         "`Voice Agent, script-ta voice-ready koro`",
         "`DM Agent, STYLE keyword-er DM setup likho`",
         "",
-        "Commands: `!agents` • `!reel <topic>` • `!greet` • `!help`",
+        "Commands: `!agents` • `!reel <topic>` • `!viral <niche>` • "
+    "`!caption <topic>` • `!music <mood>` • `!upload` • `!mux` • "
+    "`!greet` • `!help`",
     ]
     return "\n".join(lines)
+
+
+# Social briefs — prompt templates for the caption / viral / music
+# commands (and voice turns that ask for the same work). {topic} is
+# filled in by the caller.
+CAPTION_BRIEF = (
+    "Write ready-to-post captions for this topic, in the user's language "
+    "(Bangla/Hinglish/Hindi/English as they speak). Give, labelled per "
+    "platform: (1) YouTube Shorts — title (under 100 chars), description, "
+    "tags; (2) Instagram Reels — caption + hashtags; (3) Facebook — "
+    "caption + hashtags. Plus 3 on-video caption lines (short, punchy, "
+    "for the first 3 seconds). Public-ready, copy-paste ready. "
+    "Topic: {topic}"
+)
+
+VIRAL_BRIEF = (
+    "Do viral-topic research for this niche. Give: 5 trending topics "
+    "with the angle for each, hooks that work on Shorts/Reels, WHY each "
+    "topic could go viral, and which format fits it best (talking-head, "
+    "demo, story, list, before-after). Be honest: your trends come from "
+    "training knowledge, not live data — say so plainly and never invent "
+    "fake live trend numbers. If no niche is given, ask for it first. "
+    "Niche: {topic}"
+)
+
+MUSIC_BRIEF = (
+    "Suggest the right song/music for a Short on this topic. Give: the "
+    "mood/genre that fits, 2-3 FREE tracks from the YouTube Audio "
+    "Library by mood/genre (track name + artist when you know one — "
+    "never invent a track name; if unsure, name the mood/genre and say "
+    "to search it in the Audio Library), and the exact steps to add it "
+    "in the YouTube Shorts editor or CapCut. Never claim to download "
+    "music — the user adds it in their editor. Topic/mood: {topic}"
+)
 
 
 # One-Reel Flow chain: (agent_key, prompt template).
@@ -134,7 +170,9 @@ REEL_CHAIN = [
      "ideas do."),
     ("script",
      "Best idea pe 25 sec ki Hinglish reel script likho: viewer ke dard wala "
-     "hook, 1 seekh, comment keyword CTA. Output: Hook, Script, Caption.\n"
+     "hook, 1 seekh, comment keyword CTA. Output: Hook, Script, Caption, "
+     "aur Title + Description + Hashtags (YouTube Shorts, Instagram Reels "
+     "aur Facebook — alag-alag labelled).\n"
      "Research: {prev}"),
     ("voice",
      "Is script ko ElevenLabs-ready voice script banao — female, Bangla, "
@@ -144,7 +182,12 @@ REEL_CHAIN = [
      "prompts, credits estimate, aur 'AI info' label reminder.\nScript: {prev}"),
     ("editor",
      "Is reel ka full edit plan banao: captions, effects, music, cuts + "
-     "Instagram + YouTube export settings.\nScript: {prev}"),
+     "Instagram + YouTube export settings. Edit guidance: first-3-seconds "
+     "hook, cuts, pacing, transitions aur text overlays — har ek ke saath "
+     "reason. Music: mood ke hisaab se ek FREE YouTube Audio Library "
+     "track suggest karo (track + artist) aur Shorts editor / CapCut me "
+     "add karne ke exact steps do. Music download mat karo — sirf "
+     "suggest karo.\nScript: {prev}"),
     ("dm",
      "Is reel ke liye keyword DM setup likho: keyword, auto-reply text, DM "
      "text + safety rules.\nReel: {prev}"),

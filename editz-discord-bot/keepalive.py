@@ -17,7 +17,10 @@ The bot updates the status via set_status() (thread-safe).
 
 import json
 import os
+import secrets
+import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _started = False
@@ -28,6 +31,63 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "opus_loaded": False, "ffmpeg": None, "voice_recv": False,
            "voice_selftest": "not_run", "agent_keys_set": 0}
 _status_lock = threading.Lock()
+
+# Public files for Instagram uploads: Instagram's API only accepts a
+# PUBLIC video URL, so the bot serves an attached video from its own
+# URL (/uploads/<random-token>.mp4). Token names are unguessable and
+# each file expires after its TTL (default 1 hour) and is deleted.
+# {name: (path, expires_at)}
+_public_files = {}
+_public_lock = threading.Lock()
+
+
+def register_public_file(data, suffix=".mp4", ttl_seconds=3600):
+    """Save `data` as a publicly-servable temp file.
+
+    Returns the URL path (e.g. "/uploads/AbC123.mp4") — the caller
+    prefixes it with the bot's public base URL (RENDER_EXTERNAL_URL).
+    Never raises.
+    """
+    try:
+        name = secrets.token_urlsafe(16) + (suffix or ".mp4")
+        path = os.path.join(tempfile.gettempdir(), "editz_upload_" + name)
+        with open(path, "wb") as f:
+            f.write(data)
+        with _public_lock:
+            _public_files[name] = (path, time.time() + ttl_seconds)
+        return "/uploads/" + name
+    except OSError:
+        return ""
+
+
+def _serve_public_file(name):
+    """Return (path, content_type) for a live public file, else None."""
+    with _public_lock:
+        entry = _public_files.get(name)
+        if entry is None:
+            return None
+        path, expires = entry
+        if time.time() > expires:
+            del _public_files[name]
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return None
+        return path
+
+
+def _cleanup_public_files():
+    """Delete expired public files (lazy, runs on each /uploads hit)."""
+    now = time.time()
+    with _public_lock:
+        for name, (path, expires) in list(_public_files.items()):
+            if now > expires:
+                del _public_files[name]
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
 
 def set_status(**kwargs):
@@ -43,6 +103,22 @@ class _Handler(BaseHTTPRequestHandler):
                 body = json.dumps({"status": "ok", "bot": "editz-agents",
                                    **_status}).encode()
             self._send(200, "application/json", body)
+        elif self.path.startswith("/uploads/"):
+            # Public video files for Instagram uploads (see above).
+            # Token names are random; unknown/expired names get a 404.
+            _cleanup_public_files()
+            name = self.path[len("/uploads/"):].split("?", 1)[0].split("/")[0]
+            found = _serve_public_file(name)
+            if found is None:
+                self._send(404, "text/plain", b"not found")
+                return
+            try:
+                with open(found, "rb") as f:
+                    data = f.read()
+            except OSError:
+                self._send(404, "text/plain", b"not found")
+                return
+            self._send(200, "video/mp4", data)
         else:
             body = b"Editz Agents bot is running - 6 agents online"
             self._send(200, "text/plain", body)

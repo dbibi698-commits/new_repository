@@ -892,6 +892,355 @@ check("count_agent_keys_set is 6 when all set",
 for _k in list(G.AGENT_KEY_ENV.values()):
     os.environ.pop(_k, None)
 
+# ---------------------------------------------------------------- social personas
+print("== social personas ==")
+check("research system has viral research (trending/why viral)",
+      "trending" in BY_KEY["research"].system.lower()
+      and "go viral" in BY_KEY["research"].system.lower())
+check("research system is honest about knowledge-based trends",
+      "fake live trend" in BY_KEY["research"].system.lower())
+check("research system asks for the niche when missing",
+      "ask for it first" in BY_KEY["research"].system.lower())
+check("script system has captions/descriptions/hashtags",
+      "hashtags" in BY_KEY["script"].system.lower()
+      and "on-video captions" in BY_KEY["script"].system.lower()
+      and "YouTube Shorts" in BY_KEY["script"].system)
+check("visual system has viral/format guidance",
+      "format fits" in BY_KEY["visual"].system.lower())
+check("editor system has edit guidance (first 3 seconds + reasons)",
+      "first-3-seconds" in BY_KEY["editor"].system.lower()
+      and "reason" in BY_KEY["editor"].system.lower())
+check("editor system suggests YouTube Audio Library music",
+      "YouTube Audio Library" in BY_KEY["editor"].system)
+check("editor system never downloads music from YouTube",
+      "never download" in BY_KEY["editor"].system.lower())
+check("base still forbids auto-post (confirm-gated uploads only)",
+      "explicitly confirms" in BY_KEY["research"].system.lower())
+
+# ---------------------------------------------------------------- social routing
+print("== social routing ==")
+from routing import CAPTION_BRIEF, MUSIC_BRIEF, VIRAL_BRIEF
+check("CAPTION_BRIEF exists, has {topic}, per-platform labels",
+      "{topic}" in CAPTION_BRIEF
+      and "YouTube Shorts" in CAPTION_BRIEF
+      and "Instagram Reels" in CAPTION_BRIEF
+      and "Facebook" in CAPTION_BRIEF
+      and "hashtags" in CAPTION_BRIEF.lower())
+check("VIRAL_BRIEF exists, honest about live data",
+      "{topic}" in VIRAL_BRIEF
+      and "fake live trend" in VIRAL_BRIEF.lower()
+      and "format" in VIRAL_BRIEF.lower())
+check("MUSIC_BRIEF exists, Audio Library + no download claim",
+      "{topic}" in MUSIC_BRIEF
+      and "YouTube Audio Library" in MUSIC_BRIEF
+      and "download" in MUSIC_BRIEF.lower())
+_reel_templates = dict(REEL_CHAIN)
+check("reel chain script step adds Title/Description/Hashtags",
+      "Title" in _reel_templates["script"]
+      and "Hashtags" in _reel_templates["script"])
+check("reel chain editor step adds music suggestion",
+      "Audio Library" in _reel_templates["editor"])
+check("agents list mentions the social commands",
+      all(c in agents_list_text() for c in
+          ("!caption", "!viral", "!music", "!upload", "!mux")))
+
+# ---------------------------------------------------------------- social uploads (mocked)
+print("== social uploads (mocked) ==")
+import social as SOC
+
+check("parse upload youtube",
+      SOC.parse_upload_command("youtube My Title") ==
+      {"platforms": ["youtube"], "title": "My Title"})
+check("parse upload aliases (yt/ig/fb)",
+      SOC.parse_upload_command("yt T")["platforms"] == ["youtube"]
+      and SOC.parse_upload_command("ig T")["platforms"] == ["instagram"]
+      and SOC.parse_upload_command("fb T")["platforms"] == ["facebook"])
+check("parse upload all -> 3 platforms",
+      SOC.parse_upload_command("all T")["platforms"] ==
+      ["youtube", "instagram", "facebook"])
+check("parse upload rejects bad platform / no title",
+      SOC.parse_upload_command("twitter T") is None
+      and SOC.parse_upload_command("youtube") is None
+      and SOC.parse_upload_command("") is None)
+
+
+class _FakeAtt:
+    def __init__(self, filename="", content_type="", size=0):
+        self.filename = filename
+        self.content_type = content_type
+        self.size = size
+
+
+check("video attachment by content-type",
+      SOC.is_video_attachment(_FakeAtt("x", "video/mp4")))
+check("video attachment by extension",
+      SOC.is_video_attachment(_FakeAtt("clip.mov", "")))
+check("non-video is not a video attachment",
+      SOC.is_video_attachment(_FakeAtt("pic.png", "image/png")) is False)
+check("audio attachment by content-type + extension",
+      SOC.is_audio_attachment(_FakeAtt("s.mp3", "audio/mpeg"))
+      and SOC.is_audio_attachment(_FakeAtt("s.wav", "")))
+check("video is not an audio attachment",
+      SOC.is_audio_attachment(_FakeAtt("v.mp4", "video/mp4")) is False)
+
+for _k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET",
+           "YOUTUBE_REFRESH_TOKEN", "INSTAGRAM_USER_ID",
+           "INSTAGRAM_ACCESS_TOKEN", "FACEBOOK_PAGE_ID",
+           "FACEBOOK_PAGE_ACCESS_TOKEN"):
+    os.environ.pop(_k, None)
+check("platform_status all False when no tokens",
+      SOC.platform_status() ==
+      {"youtube": False, "instagram": False, "facebook": False})
+os.environ["YOUTUBE_CLIENT_ID"] = "id"
+os.environ["YOUTUBE_CLIENT_SECRET"] = "sec"
+os.environ["YOUTUBE_REFRESH_TOKEN"] = "ref"
+check("platform_status youtube True when its 3 vars set",
+      SOC.platform_status()["youtube"] is True
+      and SOC.platform_status()["instagram"] is False)
+check("missing_platforms lists only the missing ones",
+      SOC.missing_platforms(["youtube", "instagram"]) == ["instagram"])
+for _k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET",
+           "YOUTUBE_REFRESH_TOKEN"):
+    os.environ.pop(_k, None)
+try:
+    SOC.refresh_youtube_token()
+    check("refresh without tokens raises UploadError", False)
+except SOC.UploadError as _e:
+    check("refresh without tokens raises UploadError (not connected)",
+          "not connected" in str(_e).lower())
+
+
+class _FakeRespH:
+    def __init__(self, status, payload, headers=None):
+        self.status_code = status
+        self._payload = payload
+        self.headers = headers or {}
+        self.text = json_lib.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+_orig_post = SOC.requests.post
+_orig_put = SOC.requests.put
+os.environ["YOUTUBE_CLIENT_ID"] = "yt-id"
+os.environ["YOUTUBE_CLIENT_SECRET"] = "yt-sec"
+os.environ["YOUTUBE_REFRESH_TOKEN"] = "yt-ref"
+_yt_calls = []
+
+
+def _fake_yt_post(url, json=None, data=None, headers=None, timeout=None):
+    _yt_calls.append(url)
+    if "oauth2.googleapis.com/token" in url:
+        return _FakeRespH(200, {"access_token": "ya29-test"})
+    if "upload/youtube" in url:
+        return _FakeRespH(200, {}, {"Location": "https://upload.test/sess1"})
+    return _FakeRespH(404, {})
+
+
+def _fake_yt_put(url, data=None, headers=None, timeout=None):
+    _yt_calls.append(url)
+    return _FakeRespH(200, {"id": "dQw4w9WgXcQ"})
+
+
+SOC.requests.post = _fake_yt_post
+SOC.requests.put = _fake_yt_put
+_yt = SOC.upload_youtube(b"fake-video-bytes", "My Short", "desc",
+                         tags=["fitness", "reel"])
+check("youtube upload returns shorts URL",
+      _yt["platform"] == "youtube" and _yt["video_id"] == "dQw4w9WgXcQ"
+      and _yt["url"] == "https://www.youtube.com/shorts/dQw4w9WgXcQ")
+check("youtube upload used refresh + resumable session + PUT",
+      any("oauth2.googleapis.com/token" in u for u in _yt_calls)
+      and any("upload/youtube" in u for u in _yt_calls)
+      and any("upload.test/sess1" in u for u in _yt_calls))
+
+os.environ["INSTAGRAM_USER_ID"] = "ig-123"
+os.environ["INSTAGRAM_ACCESS_TOKEN"] = "ig-token"
+SOC._IG_POLL_SLEEP_SECONDS = 0
+_ig_calls = []
+
+
+def _fake_ig_post(url, data=None, timeout=None, **kw):
+    _ig_calls.append(url)
+    if url.endswith("/media"):
+        return _FakeRespH(200, {"id": "container123"})
+    if url.endswith("/media_publish"):
+        return _FakeRespH(200, {"id": "media456"})
+    return _FakeRespH(404, {})
+
+
+def _fake_ig_get(url, params=None, timeout=None, **kw):
+    _ig_calls.append(url)
+    if "container123" in url:
+        return _FakeRespH(200, {"status_code": "FINISHED"})
+    if "media456" in url:
+        return _FakeRespH(200,
+                          {"permalink": "https://www.instagram.com/reel/xyz/"})
+    return _FakeRespH(404, {})
+
+
+_orig_get = SOC.requests.get
+SOC.requests.post = _fake_ig_post
+SOC.requests.get = _fake_ig_get
+_ig = SOC.upload_instagram("https://example.com/video.mp4", "my caption")
+check("instagram reel publish returns permalink",
+      _ig["platform"] == "instagram" and _ig["media_id"] == "media456"
+      and _ig["url"] == "https://www.instagram.com/reel/xyz/")
+SOC.requests.get = _orig_get
+SOC._IG_POLL_SLEEP_SECONDS = 5
+
+os.environ["FACEBOOK_PAGE_ID"] = "fb-789"
+os.environ["FACEBOOK_PAGE_ACCESS_TOKEN"] = "fb-token"
+_fb_calls = []
+
+
+def _fake_fb_post(url, data=None, files=None, timeout=None, **kw):
+    _fb_calls.append(url)
+    return _FakeRespH(200, {"id": "987654"})
+
+
+SOC.requests.post = _fake_fb_post
+_fb = SOC.upload_facebook(b"fake-video-bytes", "My Video", "desc")
+check("facebook upload returns watch URL",
+      _fb["platform"] == "facebook" and _fb["video_id"] == "987654"
+      and _fb["url"] == "https://www.facebook.com/watch/?v=987654")
+
+
+def _fake_mixed_post(url, json=None, data=None, headers=None,
+                     timeout=None, files=None, **kw):
+    if "oauth2.googleapis.com/token" in url:
+        return _FakeRespH(401, {"error": "invalid_grant"})
+    if "graph-video.facebook.com" in url:
+        return _FakeRespH(200, {"id": "987654"})
+    return _FakeRespH(404, {})
+
+
+SOC.requests.post = _fake_mixed_post
+SOC.requests.put = _fake_yt_put
+_mixed = SOC.run_uploads(["youtube", "facebook"], b"vid", "T", "d")
+check("run_uploads: one platform failing never blocks the others",
+      len(_mixed) == 2
+      and _mixed[0]["platform"] == "youtube" and "error" in _mixed[0]
+      and _mixed[1]["platform"] == "facebook"
+      and _mixed[1]["url"].endswith("987654"))
+check("format_upload_results shows success + failure lines",
+      "✅ YouTube" in SOC.format_upload_results(
+          [{"platform": "youtube", "url": "https://x/y"},
+           {"platform": "facebook", "error": "nope"}])
+      and "❌ Facebook" in SOC.format_upload_results(
+          [{"platform": "youtube", "url": "https://x/y"},
+           {"platform": "facebook", "error": "nope"}]))
+SOC.requests.post = _orig_post
+SOC.requests.put = _orig_put
+for _k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET",
+           "YOUTUBE_REFRESH_TOKEN", "INSTAGRAM_USER_ID",
+           "INSTAGRAM_ACCESS_TOKEN", "FACEBOOK_PAGE_ID",
+           "FACEBOOK_PAGE_ACCESS_TOKEN"):
+    os.environ.pop(_k, None)
+
+# music mux with real ffmpeg (imageio-ffmpeg): build a 1s test video +
+# 1s test tone, mux them, verify a valid mp4 comes back; garbage in
+# gives a clean (None, reason) instead of a crash.
+_ffmpeg = VC.ffmpeg_exe()
+if _ffmpeg:
+    import subprocess as _subprocess
+    _tmpmux = _tempfile.mkdtemp()
+    _v = os.path.join(_tmpmux, "v.mp4")
+    _a = os.path.join(_tmpmux, "a.m4a")
+    _subprocess.run([_ffmpeg, "-y", "-f", "lavfi", "-i",
+                     "color=c=black:s=320x240:d=1", "-c:v", "libx264",
+                     "-pix_fmt", "yuv420p", _v],
+                    capture_output=True, timeout=60)
+    _subprocess.run([_ffmpeg, "-y", "-f", "lavfi", "-i",
+                     "sine=frequency=440:d=1", "-c:a", "aac", _a],
+                    capture_output=True, timeout=60)
+    with open(_v, "rb") as _f:
+        _vb = _f.read()
+    with open(_a, "rb") as _f:
+        _ab = _f.read()
+    _out, _err = SOC.mux_video_audio(_vb, _ab)
+    check("mux mixes user video+audio into a valid mp4",
+          _out is not None and len(_out) > 0 and b"ftyp" in _out[:16])
+    check("mux output fits Discord's 25 MB file limit",
+          _out is not None and len(_out) <= SOC.MAX_DISCORD_FILE_BYTES)
+    _out2, _err2 = SOC.mux_video_audio(b"not a video", b"not audio")
+    check("mux garbage input -> (None, reason), never a crash",
+          _out2 is None and _err2)
+else:
+    check("ffmpeg missing — mux tests skipped (no binary)", False)
+
+# ---------------------------------------------------------------- social voice
+print("== social voice ==")
+check("work words cover music/viral/upload/caption/description/hashtag",
+      all(w in VC._WORK_WORDS for w in
+          ("music", "gaan", "song", "viral", "trending", "description",
+           "hashtag", "title", "upload")))
+check("needs_full: music request -> full",
+      VC._needs_full_work("Editor Agent, music suggest koro") == "full")
+check("needs_full: viral request -> full",
+      VC._needs_full_work("Research Agent, viral topic dao") == "full")
+check("needs_full: caption request -> full",
+      VC._needs_full_work("Script Agent, caption likho") == "full")
+check("work brief research adds viral research",
+      "go viral" in VC.WORK_BRIEF["research"].lower()
+      and "trends" in VC.WORK_BRIEF["research"].lower())
+check("work brief script adds captions/hashtags per platform",
+      "hashtags" in VC.WORK_BRIEF["script"].lower()
+      and "ready-to-shoot" in VC.WORK_BRIEF["script"])
+check("work brief editor adds music + edit guidance",
+      "Audio Library" in VC.WORK_BRIEF["editor"]
+      and "step-by-step" in VC.WORK_BRIEF["editor"].lower())
+check("work brief visual adds format guidance",
+      "perform best" in VC.WORK_BRIEF["visual"].lower())
+
+# ---------------------------------------------------------------- keepalive uploads
+print("== keepalive uploads ==")
+from keepalive import register_public_file
+_pub_path = register_public_file(b"hello-video-bytes", suffix=".mp4")
+check("register_public_file returns an /uploads/ path",
+      _pub_path.startswith("/uploads/") and _pub_path.endswith(".mp4"))
+with urllib.request.urlopen("http://127.0.0.1:18765" + _pub_path) as r:
+    _body = r.read()
+check("GET /uploads/<token> serves the bytes",
+      r.status == 200 and _body == b"hello-video-bytes")
+_expired = register_public_file(b"old", suffix=".mp4", ttl_seconds=-1)
+try:
+    urllib.request.urlopen("http://127.0.0.1:18765" + _expired)
+    check("expired public file -> 404", False)
+except urllib.error.HTTPError as _e:
+    check("expired public file -> 404", _e.code == 404)
+try:
+    urllib.request.urlopen("http://127.0.0.1:18765/uploads/nope123.mp4")
+    check("unknown public file -> 404", False)
+except urllib.error.HTTPError as _e:
+    check("unknown public file -> 404", _e.code == 404)
+
+# ---------------------------------------------------------------- render upload env
+print("== render upload env ==")
+_render_yaml = open(os.path.join(_repo, "render.yaml"),
+                    encoding="utf-8").read()
+check("render.yaml lists all 7 upload env vars",
+      all(v in _render_yaml for v in
+          ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET",
+           "YOUTUBE_REFRESH_TOKEN", "INSTAGRAM_USER_ID",
+           "INSTAGRAM_ACCESS_TOKEN", "FACEBOOK_PAGE_ID",
+           "FACEBOOK_PAGE_ACCESS_TOKEN")))
+_env_example = open(os.path.join(_repo, ".env.example"),
+                    encoding="utf-8").read()
+check(".env.example lists all 7 upload env vars (empty)",
+      all(v + "=" in _env_example for v in
+          ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET",
+           "YOUTUBE_REFRESH_TOKEN", "INSTAGRAM_USER_ID",
+           "INSTAGRAM_ACCESS_TOKEN", "FACEBOOK_PAGE_ID",
+           "FACEBOOK_PAGE_ACCESS_TOKEN")))
+check("social.py exists and is importable with platform funcs",
+      hasattr(SOC, "platform_status")
+      and hasattr(SOC, "upload_youtube")
+      and hasattr(SOC, "upload_instagram")
+      and hasattr(SOC, "upload_facebook")
+      and hasattr(SOC, "mux_video_audio"))
+
 # ---------------------------------------------------------------- summary
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

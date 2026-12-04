@@ -75,11 +75,17 @@ _VOICE_SHORT = (
 WORK_BRIEF = {
     "research": (
         "Give REAL researched ideas: current trends in this niche, topics, "
-        "hooks, and 5 reel ideas — each with a reason why it will work."
+        "hooks, and 5 reel ideas — each with a reason why it will work. "
+        "For viral research: trending topics and angles, hooks that work "
+        "on Shorts/Reels, WHY each could go viral, and which format fits "
+        "best. Label knowledge-based trends honestly — never invent fake "
+        "live trend numbers."
     ),
     "script": (
         "Give a FULL ready-to-shoot script: hook (first 2 seconds), body "
-        "with timing, CTA, and caption."
+        "with timing, CTA, and caption. Also give ready-to-post titles, "
+        "descriptions, hashtags and on-video captions for YouTube Shorts, "
+        "Instagram Reels and Facebook, labelled per platform."
     ),
     "voice": (
         "Give a voice-ready script WITH delivery direction: tone, pace, "
@@ -87,11 +93,17 @@ WORK_BRIEF = {
     ),
     "visual": (
         "Give ready-to-use Google Flow / image prompts PLUS thumbnail and "
-        "cover ideas."
+        "cover ideas. Also advise which topic/format will perform best "
+        "and why, with the first-3-seconds visual hook spelled out."
     ),
     "editor": (
         "Give a STEP-BY-STEP edit plan: cuts, transitions, captions, "
-        "music cues, and export settings."
+        "music cues, and export settings. Say HOW to edit it — the "
+        "first-3-seconds hook, cuts, pacing, transitions and text "
+        "overlays, each with a reason. Suggest the right music too: a "
+        "FREE YouTube Audio Library track for this mood + the exact "
+        "steps to add it in the Shorts editor or CapCut. Never claim to "
+        "download music."
     ),
     "dm": (
         "Give ready-to-send DM drafts PLUS a keyword auto-reply setup."
@@ -103,7 +115,9 @@ _REEL_WORDS = ("reel banao", "reel banau", "ek reel", "reel chai",
 _WORK_WORDS = ("idea", "script", "prompt", "plan", "setup", "caption",
                "hook", "likho", "likhe", "banao", "banau", "baniye",
                "tips", "flow", "export", "keyword", "reel", "thumbnail",
-               "cover", "dm setup", "research")
+               "cover", "dm setup", "research", "music", "gaan", "song",
+               "viral", "trending", "description", "hashtag", "title",
+               "upload")
 
 
 def _needs_full_work(transcript):

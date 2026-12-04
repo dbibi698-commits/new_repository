@@ -94,8 +94,45 @@ Render free plan ~15 min kono traffic na pele ghumiye jay. Tai:
 3. **Naam dhore dako:** `#editz-agents`-e likho:
    `Research Agent, fitness niche-e 5-ta reel idea dao`
    → sudhu Research Agent uttor dibe, nijer naam + avatar diye.
-4. **`!agents`** → 6 agent-er list. **`!reel fitness tips`** → full One-Reel
-   Flow (6 agents ekbar-e). **`!greet`** → greeting abar.
+4. **Social research + captions:** `!viral fitness` → trending topics,
+   hooks, keno viral hobe, kon format best. `!caption fitness tips` →
+   YouTube Shorts / Instagram Reels / Facebook-er title, description,
+   hashtags + on-video captions. `!music motivational` → Short-er jonno
+   FREE YouTube Audio Library track + Shorts editor / CapCut-e add
+   korar steps. Voice-e bolleo cholbe — agent choto summary bolbe,
+   ar puro kaj-ta text channel-e pathabe.
+5. **Upload:** video attach kore `!upload youtube <title>` (ba
+   `instagram` / `facebook` / `all`) → Script Agent title/description/
+   tags baniye dekhabe → tumi `!upload confirm <id>` likhle tobei
+   upload hobe. Confirm chara kichu upload hoy na. `!upload` likhle
+   kon platform connected dekhabe. `!mux` (video + audio attach kore)
+   → ffmpeg diye mix kore file ferot debe.
+
+---
+
+## Social connect (YouTube / Instagram / Facebook)
+
+Upload-er jonno token lagbe — token chara `!upload` plainly bolbe
+"not connected yet", kokhono fake success dekhabe na.
+
+- **YouTube:** Google Cloud Console-e YouTube Data API v3 enable koro →
+  OAuth client (Web application, redirect URI:
+  `https://editz-agents-privacy.onrender.com/privacy-policy.html`) →
+  authorize koro → refresh token + client id/secret Render env vars-e
+  boshao: `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`,
+  `YOUTUBE_REFRESH_TOKEN`. (Default quota ~10,000 units/day ≈ 6 uploads/day.)
+- **Instagram:** Instagram Business/Creator account Facebook Page-er
+  sathe link thakte hobe. Meta app theke long-lived token nao
+  (`instagram_basic` + `instagram_content_publish`) → Render env vars:
+  `INSTAGRAM_USER_ID`, `INSTAGRAM_ACCESS_TOKEN`. Video-ta public URL-e
+  lagbe — bot nijer URL-e serve kore dey (`/uploads/<random>.mp4`,
+  1 ghonta TTL), kono third party lage na.
+- **Facebook:** Page-er long-lived Page token nao → Render env vars:
+  `FACEBOOK_PAGE_ID`, `FACEBOOK_PAGE_ACCESS_TOKEN`.
+
+Token renew: Instagram/Facebook long-lived token ~60 din pore expire
+hoy — tokhon abar token setup korte hobe. YouTube refresh token
+long-lived (revoke na korle).
 
 ---
 
@@ -119,8 +156,18 @@ Render free plan ~15 min kono traffic na pele ghumiye jay. Tai:
   control korte parbe.
 - **Intents ON kortei hobe** (Step 2.3) — na korle join greeting ar naam
   shona kaj korbe na.
+- **Uploads (confirm-gated):** `!upload` sudhu tokhon-i upload kore
+  jokhon tumi video attach korecho AND `!upload confirm <id>` diye
+  confirm korecho. Token na thakle "not connected yet" bole. YouTube
+  default quota ≈ 6 uploads/day. Instagram Reels-er jonno video-ta
+  public URL-e lagbe — bot nijer Render URL-e serve kore (random
+  token, 1 ghonta TTL). **Bot kokhono YouTube theke music download
+  kore na, ar video-te audio bake kore na** — music suggest kore
+  (YouTube Audio Library free tracks), ar `!mux` sudhu tomar dewa
+  video + audio file mix kore.
 - **No auto-post / no auto-DM:** agents sudhu text dey — post ar DM tumi
-  nije korbe (app-er motoi niyom).
+  nije korbe (app-er motoi niyom). Upload-o sudhu tomar confirm-er
+  porei hoy.
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
 - **Per-agent alada account noy:** 6 agents 1-ta bot-er webhook diye ashe —

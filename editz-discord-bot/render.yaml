@@ -30,6 +30,24 @@ services:
         sync: false
       - key: GEMINI_API_KEY_DM
         sync: false
+      # Social uploads (tokens are set up separately; upload commands
+      # say "not connected yet" until these land). YouTube: OAuth
+      # client + refresh token. Instagram: IG user id + long-lived
+      # token. Facebook: Page id + long-lived Page token.
+      - key: YOUTUBE_CLIENT_ID
+        sync: false
+      - key: YOUTUBE_CLIENT_SECRET
+        sync: false
+      - key: YOUTUBE_REFRESH_TOKEN
+        sync: false
+      - key: INSTAGRAM_USER_ID
+        sync: false
+      - key: INSTAGRAM_ACCESS_TOKEN
+        sync: false
+      - key: FACEBOOK_PAGE_ID
+        sync: false
+      - key: FACEBOOK_PAGE_ACCESS_TOKEN
+        sync: false
       - key: CHANNEL_ID
         sync: false
       - key: VOICE_ENABLED

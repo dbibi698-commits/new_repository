@@ -47,6 +47,7 @@ Env vars (see .env.example):
 """
 
 import asyncio
+import io
 import os
 import re
 import requests
@@ -58,8 +59,10 @@ from discord.ext import commands
 from gemini import GeminiError, count_agent_keys_set, generate_text
 from keepalive import set_status as set_health_status, start_keepalive
 from personas import AGENTS, BY_KEY
-from routing import REEL_CHAIN, agents_list_text, clean_question, detect_agent
+from routing import (CAPTION_BRIEF, MUSIC_BRIEF, REEL_CHAIN, VIRAL_BRIEF,
+                     agents_list_text, clean_question, detect_agent)
 import scheduler
+import social
 import voice_chat
 
 # ---------------------------------------------------------------- config
@@ -165,6 +168,24 @@ bot.remove_command("help")
 
 _webhooks = {}   # channel_id -> discord.Webhook
 _last_call = {}  # user_id -> timestamp (cooldown)
+
+# Pending uploads: id -> entry. An upload runs ONLY after the user
+# attaches a video AND confirms that exact video + title/description
+# with `!upload confirm <id>`. Entries expire after 10 minutes.
+_pending_uploads = {}
+UPLOAD_CONFIRM_TTL = 600  # seconds
+
+
+def _extract_tags(package_text):
+    """Hashtags from a caption package -> YouTube tags (max 15)."""
+    tags = re.findall(r"#([\w\u0980-\u09FF]+)", package_text or "")
+    seen = set()
+    out = []
+    for tag in tags:
+        if tag.lower() not in seen:
+            seen.add(tag.lower())
+            out.append(tag)
+    return out[:15]
 
 
 # ---------------------------------------------------------------- helpers
@@ -449,14 +470,22 @@ async def cmd_help(ctx):
         "Commands:\n"
         "`!agents` — 6 agent-er list\n"
         "`!reel <topic>` — full One-Reel Flow (6 agents, ekbar-e)\n"
+        "`!viral <niche>` — viral-topic research (Research Agent)\n"
+        "`!caption <topic>` — title/description/hashtags/captions\n"
+        "`!music <mood>` — Short-er music suggestion (Editor Agent)\n"
+        "`!upload` — video upload (YouTube/Instagram/Facebook, "
+        "confirm kore tobei upload hobe)\n"
+        "`!mux` — video + audio file mix kore dao (2-ta attach koro)\n"
         "`!schedule <time> <task>` — schedule koro (jemon: "
         "`!schedule tomorrow 10:00 Research Agent, 5 idea dao`)\n"
         "`!schedule list` — pending schedules\n"
         "`!schedule cancel <id>` — cancel koro\n"
         "`!greet` — team greeting abar\n"
         "`!help` — ei help-ta\n\n"
-        "Server-e join korlei / voice channel-e dhuklei team nije theke "
-        "greet korbe. 🎉"
+        "Upload-e sudhu confirm-er porei hoy — video attach kore "
+        "`!upload youtube <title>` likho, package dekhe "
+        "`!upload confirm <id>` likho. Token na thakle bot plainly "
+        "bolbe 'not connected yet'. 🎉"
     )
 
 
@@ -529,6 +558,223 @@ async def cmd_reel(ctx, *, topic: str = ""):
         await asyncio.sleep(0.5)
     await ctx.send("✅ Reel ready! Uporer 6-ta step check kore post koro. "
                    "(Auto-post hoy na — post tumi korbe.)")
+
+
+@bot.command(name="viral")
+async def cmd_viral(ctx, *, niche: str = ""):
+    """Viral-topic research: `!viral <niche>` (Research Agent)."""
+    niche = (niche or "").strip()
+    if not niche:
+        await ctx.send("Niche dao — jemon: `!viral fitness`")
+        return
+    await ask_agent(ctx.channel, BY_KEY["research"],
+                    VIRAL_BRIEF.format(topic=niche))
+
+
+@bot.command(name="caption")
+async def cmd_caption(ctx, *, topic: str = ""):
+    """Ready-to-post captions: `!caption <topic>` (Script Agent)."""
+    topic = (topic or "").strip()
+    if not topic:
+        await ctx.send("Topic dao — jemon: `!caption fitness tips`")
+        return
+    await ask_agent(ctx.channel, BY_KEY["script"],
+                    CAPTION_BRIEF.format(topic=topic))
+
+
+@bot.command(name="music")
+async def cmd_music(ctx, *, mood: str = ""):
+    """Music suggestion: `!music <mood/topic>` (Editor Agent)."""
+    mood = (mood or "").strip()
+    if not mood:
+        await ctx.send("Mood/topic dao — jemon: `!music motivational`")
+        return
+    await ask_agent(ctx.channel, BY_KEY["editor"],
+                    MUSIC_BRIEF.format(topic=mood))
+
+
+@bot.command(name="mux")
+async def cmd_mux(ctx):
+    """Mix a user-supplied video + audio file into one video.
+
+    Attach exactly 2 files: a video and an audio file. The bot muxes
+    them with ffmpeg and sends the result back (<= 25 MB). The bot
+    NEVER downloads audio from YouTube — both files must come from
+    the user.
+    """
+    atts = list(getattr(ctx.message, "attachments", []) or [])
+    video = next((a for a in atts if social.is_video_attachment(a)), None)
+    audio = next((a for a in atts if social.is_audio_attachment(a)), None)
+    if video is None or audio is None:
+        await ctx.send(
+            "🎵 2-ta file attach koro: **ekta video + ekta audio** — "
+            "jemon: `!mux` (video.mp4 + song.mp3 attach kore). "
+            "Ami ffmpeg diye mix kore file-ta ferot debo.")
+        return
+    if (video.size or 0) > social.MAX_UPLOAD_BYTES or \
+            (audio.size or 0) > social.MAX_UPLOAD_BYTES:
+        await ctx.send("⚠️ File-ta beshi boro — 100 MB-er niche file dao.")
+        return
+    await ctx.send("🎵 Music mix korchi… ⏳")
+    try:
+        video_bytes = await video.read()
+        audio_bytes = await audio.read()
+    except Exception as exc:
+        await ctx.send(f"⚠️ File download korte parlam na ({exc}).")
+        return
+    try:
+        out, err = await asyncio.to_thread(
+            social.mux_video_audio, video_bytes, audio_bytes)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Music mix korte parlam na ({exc}).")
+        return
+    if out is None:
+        await ctx.send(f"⚠️ {err}")
+        return
+    await ctx.send(
+        "✅ Music mix ready! Video + audio ek kore dilam — "
+        "CapCut/Shorts editor-eo eki kaj kora jay.",
+        file=discord.File(io.BytesIO(out), filename="muxed.mp4"))
+
+
+@bot.command(name="upload")
+async def cmd_upload(ctx, *, args: str = ""):
+    """Upload a video — confirm-gated, never automatic.
+
+    `!upload` -> connection status + usage
+    `!upload youtube|instagram|facebook|all <title>` (+ video attachment)
+        -> Script Agent writes the title/description/tags package,
+           bot shows it and waits for `!upload confirm <id>`
+    `!upload confirm <id>` -> upload to the chosen platforms
+    `!upload cancel <id>` -> drop the pending upload
+    """
+    args = (args or "").strip()
+    low = args.lower()
+    status = social.platform_status()
+
+    def _status_lines():
+        lines = ["📤 **Upload status:**"]
+        for p in ("youtube", "instagram", "facebook"):
+            mark = "✅ Connected" if status[p] else "❌ Not connected yet"
+            lines.append(f"• {social.DISPLAY[p]}: {mark}")
+        return "\n".join(lines)
+
+    if low in ("", "status", "help"):
+        await ctx.send(
+            _status_lines() + "\n\n"
+            "Upload korte: video attach kore likho\n"
+            "`!upload youtube <title>` / `!upload instagram <title>` /\n"
+            "`!upload facebook <title>` / `!upload all <title>`\n"
+            "Tarpor ami title/description/tags baniye dekhiye debo — "
+            "tumi `!upload confirm <id>` likhle tobei upload hobe. "
+            "Confirm chara kichu upload hoy na.")
+        return
+    if low.startswith("cancel "):
+        sid = args.split(None, 1)[1].strip()
+        entry = _pending_uploads.get(sid)
+        if entry is None or entry.get("user_id") != ctx.author.id:
+            await ctx.send("⚠️ Oi id-r kono pending upload pelam na.")
+            return
+        del _pending_uploads[sid]
+        await ctx.send("✅ Pending upload cancel kore dilam.")
+        return
+    if low.startswith("confirm "):
+        sid = args.split(None, 1)[1].strip()
+        entry = _pending_uploads.pop(sid, None)
+        if entry is None or entry.get("user_id") != ctx.author.id:
+            await ctx.send("⚠️ Oi id-r kono pending upload pelam na.")
+            return
+        if time.time() - entry.get("created_at", 0) > UPLOAD_CONFIRM_TTL:
+            await ctx.send("⏰ Confirm-er time sesh (10 min) — "
+                           "`!upload` diye abar banao.")
+            return
+        await ctx.send(
+            f"📤 Upload korchi — {', '.join(social.DISPLAY[p] for p in entry['platforms'])}… ⏳")
+        try:
+            results = await asyncio.to_thread(
+                social.run_uploads,
+                entry["platforms"], entry["video_bytes"], entry["title"],
+                entry["description"], entry["tags"],
+                entry["content_type"], entry["description"],
+                entry["filename"])
+        except Exception as exc:
+            results = [{"platform": p, "error": f"Upload error: {exc}"}
+                       for p in entry["platforms"]]
+        summary = social.format_upload_results(results)
+        await ctx.send(f"**Upload result — {entry['title']}**\n{summary}")
+        try:
+            await dm_boss(ctx.author,
+                          f"📤 Upload done — {entry['title']}:\n{summary}",
+                          fallback_channel=ctx.channel)
+        except Exception:
+            pass
+        return
+    parsed = social.parse_upload_command(args)
+    if parsed is None:
+        await ctx.send(
+            "Usage: video attach kore likho\n"
+            "`!upload youtube <title>` / `!upload instagram <title>` /\n"
+            "`!upload facebook <title>` / `!upload all <title>`")
+        return
+    missing = social.missing_platforms(parsed["platforms"])
+    if missing:
+        names = ", ".join(social.DISPLAY[p] for p in missing)
+        await ctx.send(
+            f"⚠️ {names} not connected yet — token setup ekhono complete "
+            "hoy ni. Setup hoye gele abar try koro.")
+        return
+    atts = list(getattr(ctx.message, "attachments", []) or [])
+    video = next((a for a in atts if social.is_video_attachment(a)), None)
+    if video is None:
+        await ctx.send(
+            "🎬 Video file attach koro — `!upload "
+            f"{parsed['platforms'][0]} {parsed['title']}` (video attach kore).")
+        return
+    if (video.size or 0) > social.MAX_UPLOAD_BYTES:
+        await ctx.send("⚠️ Video-ta beshi boro — 100 MB-er niche file dao.")
+        return
+    await ctx.send("📝 Title/description/tags banacchi… ⏳")
+    try:
+        video_bytes = await video.read()
+    except Exception as exc:
+        await ctx.send(f"⚠️ Video download korte parlam na ({exc}).")
+        return
+    package = ""
+    try:
+        package, _m = await asyncio.to_thread(
+            generate_text,
+            CAPTION_BRIEF.format(topic=parsed["title"]),
+            BY_KEY["script"].system, agent_key="script")
+    except Exception as exc:
+        print(f"[upload] caption package failed ({exc}) — title only")
+        package = ""
+    tags = _extract_tags(package)
+    description = package.strip()[:5000]
+    entry_id = os.urandom(4).hex()
+    _pending_uploads[entry_id] = {
+        "user_id": ctx.author.id,
+        "guild_id": ctx.guild.id if ctx.guild else 0,
+        "channel_id": ctx.channel.id,
+        "platforms": parsed["platforms"],
+        "title": parsed["title"],
+        "description": description,
+        "tags": tags,
+        "video_bytes": video_bytes,
+        "filename": video.filename or "video.mp4",
+        "content_type": video.content_type or "video/mp4",
+        "created_at": time.time(),
+    }
+    plat_names = ", ".join(social.DISPLAY[p] for p in parsed["platforms"])
+    preview = description[:500] + ("…" if len(description) > 500 else "")
+    await ctx.send(
+        f"📤 **Upload ready to confirm** (id: `{entry_id}`)\n"
+        f"Platform: {plat_names}\n"
+        f"Title: {parsed['title']}\n"
+        f"File: {video.filename or 'video'} "
+        f"({len(video_bytes) // 1024} KB)\n"
+        f"Description/tags:\n{preview if preview else '(title only)'}\n\n"
+        f"Confirm korte likho: `!upload confirm {entry_id}`\n"
+        f"Cancel korte: `!upload cancel {entry_id}` (10 min-er modhye)")
 
 
 # ---------------------------------------------------------------- main
