@@ -3663,6 +3663,13 @@ def _fake_tts_all429(url, json=None, timeout=None):
 
 
 _orig_tts_post2 = G.requests.post
+# Stub the Edge fallback here: these two tests assert the GEMINI-only
+# reason (3 models listed, audio None). On a machine where Edge works,
+# the fallback would return audio and _a2/_a3 would not be None — the
+# Edge-fallback behaviour itself is tested separately below.
+_orig_edge_speak = G._edge_speak
+G._edge_speak = lambda text, voice, timeout=60: (
+    None, "edge-tts: disabled in test")
 G.requests.post = _fake_tts_all429
 _a2, _r2 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
@@ -3684,6 +3691,7 @@ _a3, _r3 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
 check("generate_speech reason distinguishes 404 from 429",
       _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 1)
+G._edge_speak = _orig_edge_speak
 
 
 # 429 on the first (documented) model switches IMMEDIATELY to the
@@ -3738,6 +3746,94 @@ check("_api_key falls back to shared key when per-agent key missing",
       G._api_key("visual") == "key-shared-test")
 os.environ.pop("GEMINI_API_KEY_RESEARCH", None)
 os.environ.pop("GEMINI_API_KEY_SCRIPT", None)
+
+# ---------------------------------------------------------------- Edge TTS fallback
+# Live 2026-12-04: all three Gemini TTS models 429 at once (the TTS
+# quota is per-PROJECT and all six keys share one project) — the bots
+# went silent even though they heard fine. generate_speech now falls
+# back to free Edge TTS (no key) after all Gemini models fail; Gemini
+# stays first so it resumes when its quota recovers.
+import edge_tts as _edge_mod
+
+check("edge_voice_for covers all six agents",
+      all(_edge_mod.edge_voice_for(k).endswith("Neural")
+          for k in ("research", "script", "voice", "visual",
+                    "editor", "dm"))
+      and len({_edge_mod.edge_voice_for(k) for k in
+               ("research", "script", "voice", "visual", "editor",
+                "dm")}) == 6)
+check("edge_voice_for maps Gemini voice names + unknown default",
+      _edge_mod.edge_voice_for(None, "Kore") == "en-IN-NeerjaNeural"
+      and _edge_mod.edge_voice_for(None, "Zephyr") == "en-GB-MaisieNeural"
+      and _edge_mod.edge_voice_for("nobody") == _edge_mod.EDGE_VOICE_DEFAULT
+      and _edge_mod.edge_voice_for() == _edge_mod.EDGE_VOICE_DEFAULT)
+
+_edge_seen = {}
+
+
+def _fake_edge_ok(text, voice, timeout=60):
+    _edge_seen["voice"] = voice
+    return b"EDGE-MP3", f"edge-tts:{voice}"
+
+
+def _fake_edge_fail(text, voice, timeout=60):
+    _edge_seen["voice"] = voice
+    return None, f"edge-tts:{voice}: boom"
+
+
+_orig_edge2 = G._edge_speak
+G.requests.post = _fake_tts_all429
+G._edge_speak = _fake_edge_ok
+_ae, _me = G.generate_speech("hi", "Aoede", agent_key="script",
+                              timeout=25)
+check("Edge fallback speaks when all Gemini TTS models 429",
+      _ae == b"EDGE-MP3" and _me == "edge-tts:en-GB-SoniaNeural")
+check("Edge fallback uses the CALLED agent's Edge voice",
+      _edge_seen.get("voice") == "en-GB-SoniaNeural")
+G._edge_speak = _fake_edge_fail
+_af, _rf = G.generate_speech("hi", "Aoede", agent_key="script",
+                              timeout=25)
+check("Edge fallback failure still lists every attempt",
+      _af is None and _rf.count("429") == 3
+      and "edge-tts" in _rf
+      and all(m in _rf for m in G.TTS_MODELS))
+G._edge_speak = _orig_edge2
+G.requests.post = _orig_tts_post2
+
+
+# _tts_sync records which engine spoke (for /health tts_engine) and
+# names the agent KEY (never the value) on failure, so a 429 can be
+# traced to one agent's key vs the shared project quota.
+_orig_vc_speech = VC.generate_speech
+
+
+def _fake_vc_speech_ok(text, voice, agent_key=None, timeout=60):
+    return b"OK-AUDIO", "gemini-3.1-flash-tts-preview"
+
+
+VC.generate_speech = _fake_vc_speech_ok
+_tts_mgr._tts_engine = ""
+_ok_audio = _tts_mgr._tts_sync("hi", "Kore", agent_key="research",
+                                timeout=25)
+check("_tts_sync records tts_engine on success",
+      _ok_audio == b"OK-AUDIO"
+      and _tts_mgr._tts_engine == "gemini-3.1-flash-tts-preview"
+      and "tts_engine" in _tts_mgr.status())
+
+
+def _fake_vc_speech_fail(text, voice, agent_key=None, timeout=60):
+    return None, "gemini-3.1-flash-tts-preview: HTTP 429"
+
+
+VC.generate_speech = _fake_vc_speech_fail
+_none_audio = _tts_mgr._tts_sync("hi", "Kore", agent_key="research",
+                                  timeout=25)
+check("_tts_sync failure names the agent key (not the value)",
+      _none_audio is None
+      and "[key=research]" in _tts_mgr._counters["last_voice_error"]
+      and "key-research-test" not in
+      _tts_mgr._counters["last_voice_error"])
+VC.generate_speech = _orig_vc_speech
 
 # ---------------------------------------------------------------- snippet suites (social/Veo/image + videomaker)
 print("== snippet suites (subprocess) ==")

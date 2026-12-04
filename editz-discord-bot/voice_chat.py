@@ -939,6 +939,11 @@ class VoiceChat:
         self._greet_index = {}  # guild_id -> next greeting agent index
         self._last_greet = {}   # (guild_id, user_id) -> timestamp
         self._selftest = "not_run"
+        # Which TTS engine spoke last (Gemini model name or
+        # "edge-tts:<voice>") — /health shows it, so the next check can
+        # see at a glance whether the bots are speaking via Gemini or
+        # via the Edge fallback, and which agent voice was used.
+        self._tts_engine = ""
         # Live counters for /health (see _ZERO_COUNTERS for the fields).
         # Counters reset on restart; that is fine — they prove the LIVE
         # path since this process started, which is what matters.
@@ -1282,6 +1287,7 @@ class VoiceChat:
         with self._counter_lock:
             counters = dict(self._counters)
         counters["ack_clips_cached"] = len(self._ack_clips)
+        counters["tts_engine"] = self._tts_engine
         counters["listening"] = listening
         counters["audio_frames_received"] = self._frames_total()
         # Last audio frame received (any user) — 0 means never.
@@ -1545,6 +1551,10 @@ class VoiceChat:
             return None
         if audio:
             self._bump("tts_ok")
+            # Record which engine spoke (Gemini model or edge-tts:<voice>)
+            # — /health publishes it so the next check shows whether the
+            # bots are on Gemini or on the Edge fallback.
+            self._tts_engine = reason
             # A success proves the TTS path is healthy again — clear
             # any stale TTS error (it must not hide behind the
             # last-failure text while the bot is speaking fine).
@@ -1552,8 +1562,11 @@ class VoiceChat:
             return audio
         self._bump("tts_failed")
         # Surface the real reason (model + status/timeout) instead of
-        # the generic line — /health is the only TTS diagnostic.
-        self._set_error(f"TTS returned no audio ({reason})")
+        # the generic line — /health is the only TTS diagnostic. The
+        # agent KEY NAME (never the key value) is appended so a 429 can
+        # be traced to one agent's key vs the shared project quota.
+        self._set_error(
+            f"TTS returned no audio ({reason}) [key={agent_key or 'shared'}]")
         return None
 
     async def _tts(self, text, voice, agent_key=None):

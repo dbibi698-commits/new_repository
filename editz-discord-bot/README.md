@@ -225,6 +225,16 @@ long-lived (revoke na korle).
   nije `!igautoreply on` / `!igdmautoreply on` likhe chalu koro — default OFF.
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
+- **Speaking — Gemini TTS + Edge TTS fallback:** prottek agent NIJER
+  Gemini key diye bole (3-ta model: 3.1-flash-tts-preview →
+  2.5-flash-preview-tts → 3.8-flash-tts). Kintu 6-ta key EKI Gemini
+  project-e, tai free-tier TTS quota sesh hole 3-ta model-i ek sathe
+  429 dey — tokhon bot Edge TTS (Microsoft, free, key lage na) diye
+  bole, prottek agent NIJER Edge voice-e (Research=Neerja,
+  Script=Sonia, Voice=Aria, Visual=Natasha, Editor=Jenny,
+  DM=Maisie). Gemini quota fire ele bot nije theke Gemini-te fire
+  jay. `/health`-e `tts_engine` dekhay kon engine-e bolche, ar
+  `last_voice_error`-e kon model/key 429 diyeche lekha thake.
 - **Per-agent alada account:** ekhon 6 agents-er NIJER Discord bot
   account ache (6-ta token, "Six agent bots" section dekho) — channel-e
   naam/avatar alada, ar voice-e 6-ta alada tile dekhabe. Text reply ekhono

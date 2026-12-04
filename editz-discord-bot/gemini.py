@@ -6,7 +6,10 @@ Models (same as the Editz Agents Android app v1.1.0):
   Text: gemini-3.8-flash  -> fallback gemini-3.5-flash-lite
   Voice understand: gemini-3.5-flash-lite FIRST (fastest — speed matters
     for a live voice turn) -> fallback gemini-3.8-flash
-  TTS:  gemini-3.8-flash-tts -> fallback gemini-3.1-flash-tts-preview
+  TTS:  gemini-3.1-flash-tts-preview -> gemini-2.5-flash-preview-tts ->
+    gemini-3.8-flash-tts -> Edge TTS (free, no key; fallback when the
+    shared-project Gemini TTS quota 429s on every model — see
+    generate_speech and edge_tts.py).
 
 IMPORTANT: gemini-3.8-flash REJECTS temperature / top_p / top_k — the
 request body contains ONLY maxOutputTokens (plus responseModalities /
@@ -30,6 +33,9 @@ import re
 import time
 
 import requests
+
+from edge_tts import edge_speak as _edge_speak
+from edge_tts import edge_voice_for as _edge_voice_for
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
@@ -276,6 +282,17 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             attempts.append(f"{model}: bad response ({exc})")
             continue
+    # All three Gemini models failed — usually HTTP 429: the free-tier
+    # TTS quota is per-PROJECT, and all six per-agent keys live in one
+    # project, so they exhaust together. Fall back to free Edge TTS
+    # (no key, no quota) so the bots can still speak; Gemini stays
+    # first in the chain, so it resumes automatically when its quota
+    # recovers. The Edge voice is the called agent's own mapped voice.
+    edge_voice = _edge_voice_for(agent_key, voice)
+    audio, edge_reason = _edge_speak(text, edge_voice, timeout=timeout)
+    if audio:
+        return audio, f"edge-tts:{edge_voice}"
+    attempts.append(edge_reason)
     return None, "; ".join(attempts) if attempts else "TTS failed on all models"
 
 
