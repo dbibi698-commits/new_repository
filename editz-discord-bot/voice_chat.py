@@ -36,12 +36,29 @@ import io
 import os
 import re
 import shutil
+import struct
 import tempfile
 import threading
 import time
 import wave
 
 import discord
+
+try:
+    # CryptoError is what the ext reader's callback swallows on a bad
+    # packet — the DAVE decryptor raises it so one failed decrypt drops
+    # one packet instead of killing the reader.
+    from nacl.exceptions import CryptoError as _CryptoError
+except Exception:  # pragma: no cover - pynacl is a hard voice dep
+    class _CryptoError(Exception):
+        pass
+
+try:
+    # davey (Discord DAVE / MLS) — discord.py imports it lazily, so do
+    # we: when it is missing, DAVE is simply unavailable (classic only).
+    import davey as _davey
+except Exception:  # pragma: no cover
+    _davey = None
 
 from gemini import GeminiError, generate_speech, generate_text, understand_voice
 from keepalive import set_status as set_health_status
@@ -129,6 +146,14 @@ _ZERO_COUNTERS = {
     "speaking_events_seen": 0,
     "sink_attaches": 0, "sink_reattaches": 0, "full_reconnects": 0,
     "reader_error": "", "last_frame_at": 0.0,
+    # DAVE-aware decrypt (see DaveAwareDecryptor): how many RTP packets
+    # were MLS-decrypted, how many failed, how many arrived for an
+    # SSRC the gateway has not mapped to a user yet, how many went
+    # through the classic path (DAVE not negotiated), and RTCP
+    # decrypt failures (RTCP is best-effort, never on the audio path).
+    "dave_decrypt_ok": 0, "dave_decrypt_fail": 0,
+    "dave_unknown_ssrc": 0, "dave_classic_ok": 0,
+    "dave_rtcp_fail": 0,
 }
 
 # What "do the REAL work" means per agent: the concrete work product
@@ -332,11 +357,15 @@ def _tone_wav(seconds=0.5, freq=660.0, amplitude=6000):
 def _maybe_force_classic():
     """FORCE_CLASSIC_VOICE=1: offer DAVE protocol version 0 (classic mode).
 
-    Off by default. Discord's DAVE (E2EE voice) encrypts RTP with MLS
-    keys, which discord-ext-voice-recv cannot decrypt — if the live
-    /health shows dave_protocol_version > 0, classic mode is the fix:
-    set the env var and redeploy. A server that REQUIRES DAVE would
-    fail the connect loudly (visible in /health), never silently.
+    Off by default — and PROVEN NOT TO WORK for this guild: on
+    2026-12-04 the server REFUSED the voice connect entirely with
+    DAVE version 0 offered (bot stayed out of voice for 90s), so DAVE
+    is mandatory here and classic is not an option. The real fix is
+    the DAVE-aware decryptor (DaveAwareDecryptor) below, which reads
+    MLS-encrypted media through the live dave_session. This switch
+    stays only as a dead escape hatch in case Discord ever allows
+    classic again; a server that requires DAVE fails the connect
+    loudly (visible in /health), never silently.
     """
     if os.environ.get("FORCE_CLASSIC_VOICE", "0") != "1":
         return False
@@ -348,6 +377,171 @@ def _maybe_force_classic():
     except Exception as exc:
         print(f"[voice] classic-mode switch failed: {exc}")
         return False
+
+
+class DaveAwareDecryptor:
+    """Drop-in replacement for the ext's PacketDecryptor that understands DAVE.
+
+    Wire format — proven by discord.py's own send path
+    (VoiceClient._get_voice_packet): the opus frame is MLS-encrypted
+    FIRST (dave_session.encrypt_opus), THEN transport-encrypted with
+    the classic voice key (AEAD rtpsize). Receiving is the exact
+    inverse: classic transport decrypt FIRST, then davey MLS decrypt.
+    So decrypt_rtp() = classic.decrypt_rtp(packet) -> MLS frame
+    -> dave_session.decrypt(user_id, MediaType.audio, frame) -> opus.
+    (The davey docs say the same: decrypt is used "after transport
+    decryption".)
+
+    Why the classic decryptor alone can never hear under DAVE: its
+    AEAD transport decrypt SUCCEEDS (the transport layer is intact)
+    and yields MLS ciphertext — which the opus decoder then chokes on
+    (ValueError), killing the reader. The failure is invisible to the
+    old watchdog because the reader reports "listening" until the
+    router thread dies.
+
+    Failure policy (the reader must NEVER die on a bad packet):
+    - DAVE not negotiated -> exactly the classic decryptor, zero
+      behavior change.
+    - DAVE active, SSRC not yet mapped to a user -> CryptoError
+      (the ext reader's callback swallows it; the packet is dropped,
+      the reader lives; the mapping arrives with the gateway speaking
+      event, so only the first packet(s) of a new speaker are lost).
+    - DAVE active, session not ready / decrypt raises -> CryptoError
+      (same swallow). The MLS bytes are NEVER returned as opus — that
+      is what poisoned the decoder before. The one exception is
+      passthrough mode: if the sender's decryptor is in passthrough,
+      the frame is genuinely unencrypted classic opus and is returned
+      as-is.
+    - RTCP is best-effort (never on the audio path): classic decrypt,
+      then DAVE-decrypt the body when possible; on failure the classic
+      result is returned and the failure is counted, never raised.
+
+    The dave_session object is looked up FRESH on every packet from
+    vc._connection (it is recreated on every reconnect), never cached.
+    All state is per-voice-client, so the same code runs unchanged for
+    one bot or for six agent bots. Counters go to the manager via the
+    bump callback (thread-safe there); last_error is kept locally for
+    debugging and is also visible via the fail counter in /health.
+    """
+
+    def __init__(self, voice_client, classic, bump=None):
+        self.vc = voice_client
+        self.classic = classic
+        self._bump = bump or (lambda name, amount=1: None)
+        self._lock = threading.Lock()
+        self._last_error = ""
+
+    # -- session lookup (fresh every packet) ------------------------
+    def _conn(self):
+        try:
+            return getattr(self.vc, "_connection", None)
+        except Exception:
+            return None
+
+    def _dave_session(self):
+        conn = self._conn()
+        if conn is None:
+            return None
+        try:
+            return getattr(conn, "dave_session", None)
+        except Exception:
+            return None
+
+    def _dave_active(self):
+        """DAVE negotiated for this connection (version > 0 + session)."""
+        if _davey is None:
+            return False
+        conn = self._conn()
+        if conn is None:
+            return False
+        try:
+            if int(getattr(conn, "dave_protocol_version", 0) or 0) <= 0:
+                return False
+            return getattr(conn, "dave_session", None) is not None
+        except Exception:
+            return False
+
+    def _note(self, name, error=None):
+        if error is not None:
+            with self._lock:
+                self._last_error = str(error)[:200]
+        try:
+            self._bump(name)
+        except Exception:
+            pass
+
+    @property
+    def last_error(self):
+        with self._lock:
+            return self._last_error
+
+    def update_secret_key(self, secret_key):
+        """Rekey the classic transport layer (delegated, never raises)."""
+        try:
+            self.classic.update_secret_key(secret_key)
+        except Exception:
+            pass
+
+    # -- RTP (the audio path) ---------------------------------------
+    def decrypt_rtp(self, packet):
+        """Transport-decrypt, then MLS-decrypt -> opus frame bytes."""
+        if not self._dave_active():
+            self._note("dave_classic_ok")
+            return self.classic.decrypt_rtp(packet)
+        try:
+            user_id = self.vc._ssrc_to_id.get(packet.ssrc)
+        except Exception:
+            user_id = None
+        if user_id is None:
+            self._note("dave_unknown_ssrc")
+            raise _CryptoError("dave: unknown ssrc %s" % packet.ssrc)
+        session = self._dave_session()
+        if session is None or not getattr(session, "ready", False):
+            self._note("dave_decrypt_fail", "dave session not ready")
+            raise _CryptoError("dave: session not ready")
+        # Layer 1: classic transport decrypt -> MLS-encrypted frame.
+        frame = self.classic.decrypt_rtp(packet)
+        # Layer 2: MLS decrypt -> opus frame.
+        try:
+            plain = session.decrypt(user_id, _davey.MediaType.audio,
+                                    frame)
+        except Exception as exc:
+            # Passthrough: this sender's frames are genuinely
+            # unencrypted classic opus — return them as-is.
+            try:
+                if session.can_passthrough(user_id):
+                    self._note("dave_classic_ok")
+                    return frame
+            except Exception:
+                pass
+            self._note("dave_decrypt_fail", exc)
+            raise _CryptoError("dave decrypt failed: %s" % exc) from exc
+        self._note("dave_decrypt_ok")
+        return plain
+
+    # -- RTCP (best-effort, never on the audio path) -----------------
+    def decrypt_rtcp(self, data):
+        """Classic transport decrypt, then DAVE-decrypt the body if any.
+
+        Returns the full RTCP datagram (8-byte header + body), matching
+        what the ext expects. On any DAVE failure the classic result is
+        returned and the failure counted — RTCP never kills the reader.
+        """
+        plain = self.classic.decrypt_rtcp(data)
+        if not self._dave_active():
+            return plain
+        try:
+            ssrc = struct.unpack_from(">I", plain, 4)[0]
+            user_id = self.vc._ssrc_to_id.get(ssrc)
+            session = self._dave_session()
+            if user_id is None or session is None:
+                return plain
+            body = session.decrypt(user_id, _davey.MediaType.audio,
+                                   plain[8:])
+            return plain[:8] + body
+        except Exception as exc:
+            self._note("dave_rtcp_fail", exc)
+            return plain
 
 
 # ---------------------------------------------------------------- listen sink
@@ -551,15 +745,19 @@ class VoiceChat:
             arrive. Only a brand-new VoiceClient fixes it.
         voice_ws_latency: voice-websocket heartbeat latency (None = the
             WS is gone / never heartbeated — SPEAKING ops cannot arrive)
-        dave_protocol_version: >0 means DAVE (E2EE) media, which the
-            classic decryptor cannot read (see _maybe_force_classic)
+        dave_protocol_version: >0 means DAVE (E2EE) media, which only
+            the DAVE-aware decryptor can read (dave_decryptor below);
+            the classic decryptor yields MLS ciphertext under DAVE.
         reader_error: the AudioReader/PacketRouter died with this error
             (usually an opus-decode failure on garbage decrypted data)
+        dave_decryptor: True when the reader's decryptor is the
+            DAVE-aware one (DaveAwareDecryptor) rather than the ext's
+            classic PacketDecryptor.
         """
         snap = {"conn_state": None, "socket_reader_alive": None,
                 "voice_ws_latency": None, "dave_protocol_version": 0,
                 "voice_mode": None, "reader_error": "",
-                "reader_active": None}
+                "reader_active": None, "dave_decryptor": None}
         try:
             conn = getattr(vc, "_connection", None)
             if conn is not None:
@@ -595,6 +793,9 @@ class VoiceChat:
                 err = getattr(reader, "error", None)
                 if err is not None:
                     snap["reader_error"] = str(err)[:200]
+                snap["dave_decryptor"] = isinstance(
+                    getattr(reader, "decryptor", None),
+                    DaveAwareDecryptor)
         except Exception:
             pass
         return snap
@@ -737,7 +938,7 @@ class VoiceChat:
         out.update({"conn_state": None, "socket_reader_alive": None,
                     "voice_ws_latency": None, "dave_protocol_version": 0,
                     "voice_mode": None, "reader_error": "",
-                    "reader_active": None})
+                    "reader_active": None, "dave_decryptor": None})
         return out
 
     def _push_status(self):
@@ -986,6 +1187,10 @@ class VoiceChat:
         """Start the listen sink on an already-connected voice client."""
         try:
             if vc.is_listening():
+                # Reader already running — make sure it has the
+                # DAVE-aware decryptor (a failed install on the first
+                # attempt must not leave it classic forever).
+                self._install_dave_decryptor(guild, vc)
                 return
         except Exception:
             pass
@@ -994,8 +1199,36 @@ class VoiceChat:
             vc.listen(sink.sink)
             self._sinks[guild.id] = sink
             self._bump("sink_attaches")
+            self._install_dave_decryptor(guild, vc)
         except Exception as exc:
             print(f"[voice] listen failed in {guild.name}: {exc}")
+
+    def _install_dave_decryptor(self, guild, vc):
+        """Swap the reader's classic decryptor for the DAVE-aware one.
+
+        The ext builds a classic PacketDecryptor in AudioReader.__init__;
+        under DAVE that decryptor yields MLS ciphertext, which kills the
+        reader at opus-decode. Installing here (right after listen())
+        covers fresh connects, force_relisten, and full reconnects —
+        every path funnels through _ensure_listening. Idempotent: a
+        reader that already has one keeps it. Returns True when the
+        reader has a DAVE-aware decryptor afterwards.
+        """
+        try:
+            reader = getattr(vc, "_reader", None)
+            if reader is None:
+                return False
+            old = getattr(reader, "decryptor", None)
+            if old is None:
+                return False
+            if isinstance(old, DaveAwareDecryptor):
+                return True
+            reader.decryptor = DaveAwareDecryptor(
+                vc, old, bump=lambda name: self._bump(name))
+            return True
+        except Exception as exc:
+            print(f"[voice] dave decryptor install failed: {exc}")
+            return False
 
     def force_relisten(self, guild, vc=None):
         """Stop the current reader (if any) and attach a fresh sink.

@@ -542,6 +542,12 @@ async def cmd_voice(ctx):
         f"{st.get('voice_ws_latency')} | DAVE: "
         f"{st.get('dave_protocol_version')} | mode: {st.get('voice_mode')}")
     lines.append(
+        f"• DAVE decrypt: ✅ {st.get('dave_decrypt_ok', 0)} / "
+        f"❌ {st.get('dave_decrypt_fail', 0)} | unknown SSRC: "
+        f"{st.get('dave_unknown_ssrc', 0)} | classic: "
+        f"{st.get('dave_classic_ok', 0)} | decryptor: "
+        f"{'DAVE-aware' if st.get('dave_decryptor') else 'classic'}")
+    lines.append(
         f"• Reader error: {st.get('reader_error') or 'none'} | "
         f"full reconnects: {st.get('full_reconnects', 0)} | "
         f"self-test: {st.get('voice_selftest')}")

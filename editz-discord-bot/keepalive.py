@@ -50,9 +50,14 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "sink_attaches": 0, "sink_reattaches": 0,
            "full_reconnects": 0, "reader_error": "",
            "last_frame_at": 0.0,
+           # DAVE-aware decrypt (voice_chat DaveAwareDecryptor).
+           "dave_decrypt_ok": 0, "dave_decrypt_fail": 0,
+           "dave_unknown_ssrc": 0, "dave_classic_ok": 0,
+           "dave_rtcp_fail": 0,
            "conn_state": None, "socket_reader_alive": None,
            "voice_ws_latency": None, "dave_protocol_version": 0,
-           "voice_mode": None, "reader_active": None}
+           "voice_mode": None, "reader_active": None,
+           "dave_decryptor": None}
 _status_lock = threading.Lock()
 
 # Public files for Instagram uploads: Instagram's API only accepts a

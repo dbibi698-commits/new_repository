@@ -1429,6 +1429,343 @@ check("silent wav helper still exists",
 check("!voice command exists (in-chat diagnostics)",
       "voice" in {c.name for c in B.bot.commands})
 
+# ---------------------------------------------------------------- dave-aware decrypt
+print("== dave-aware decrypt ==")
+# Root cause proven live 2026-12-04: Discord mandates DAVE v1 for this
+# guild's voice (dave_protocol_version 1, mode aead_xchacha20_poly1305_
+# rtpsize), but discord-ext-voice-recv 0.5.2a179 has ZERO DAVE code.
+# Wire format (proven by discord.py's own send path, _get_voice_packet):
+#   opus --davey.encrypt_opus--> MLS frame --classic AEAD--> wire
+# so receiving is the exact inverse: classic transport decrypt FIRST,
+# then davey.decrypt(user_id, AUDIO, frame) -> opus. The classic
+# decryptor alone yields MLS ciphertext, which the opus decoder chokes
+# on (ValueError) and kills the reader. These tests prove the new
+# DaveAwareDecryptor does the two layers in the right order, never
+# returns MLS bytes as opus, and never kills the reader on a bad packet.
+from nacl.exceptions import CryptoError as _TestCryptoError
+import struct as _struct
+
+
+class _FakeClassicDecryptor:
+    """Stands in for the ext's PacketDecryptor (classic transport)."""
+    def __init__(self, rtp_result=b"MLS-FRAME",
+                 rtcp_result=None):
+        self.rtp_result = rtp_result
+        if rtcp_result is None:
+            rtcp_result = (b"\x80\xc8\x00\x06"
+                           + _struct.pack(">I", 12345) + b"MLS-RTCP")
+        self.rtcp_result = rtcp_result
+        self.rtp_calls = []
+        self.rtcp_calls = []
+        self.keys = []
+
+    def decrypt_rtp(self, packet):
+        self.rtp_calls.append(packet)
+        return self.rtp_result
+
+    def decrypt_rtcp(self, data):
+        self.rtcp_calls.append(data)
+        return self.rtcp_result
+
+    def update_secret_key(self, key):
+        self.keys.append(key)
+
+
+class _FakeDaveSession:
+    """Stands in for davey.DaveSession (live MLS session)."""
+    def __init__(self, ready=True, result=b"OPUS-FRAME", fail=False,
+                 passthrough=False):
+        self.ready = ready
+        self._result = result
+        self._fail = fail
+        self._passthrough = passthrough
+        self.decrypt_calls = []
+
+    def decrypt(self, user_id, media_type, packet):
+        self.decrypt_calls.append((user_id, media_type, packet))
+        if self._fail:
+            raise ValueError("Failed to decrypt: NoDecryptorForUser")
+        return self._result
+
+    def can_passthrough(self, user_id):
+        return self._passthrough
+
+
+class _FakeDaveConn:
+    def __init__(self, dave=1, session=None):
+        self.dave_protocol_version = dave
+        self.dave_session = session
+
+
+class _FakeDaveVC:
+    def __init__(self, ssrc_to_id=None, conn=None):
+        self._ssrc_to_id = ssrc_to_id or {}
+        self._connection = conn
+
+
+class _FakeRTPPacket:
+    def __init__(self, ssrc):
+        self.ssrc = ssrc
+
+
+def _dave_counts():
+    counts = {}
+
+    def _bump(name, amount=1):
+        counts[name] = counts.get(name, 0) + amount
+
+    return counts, _bump
+
+
+# DAVE active + known SSRC + ready session: classic first, then davey.
+_d_counts, _d_bump = _dave_counts()
+_d_classic = _FakeClassicDecryptor()
+_d_session = _FakeDaveSession()
+_d_vc = _FakeDaveVC({1234: 999},
+                    _FakeDaveConn(dave=1, session=_d_session))
+_d_dec = VC.DaveAwareDecryptor(_d_vc, _d_classic, bump=_d_bump)
+_d_pkt = _FakeRTPPacket(1234)
+_d_out = _d_dec.decrypt_rtp(_d_pkt)
+check("dave: decrypt_rtp returns opus via classic-then-davey",
+      _d_out == b"OPUS-FRAME"
+      and _d_classic.rtp_calls == [_d_pkt]
+      and _d_session.decrypt_calls == [(999, VC._davey.MediaType.audio,
+                                        b"MLS-FRAME")]
+      and _d_counts.get("dave_decrypt_ok") == 1)
+
+# DAVE inactive (version 0): exactly the classic decryptor, no davey.
+_d_counts2, _d_bump2 = _dave_counts()
+_d_classic2 = _FakeClassicDecryptor()
+_d_session2 = _FakeDaveSession()
+_d_vc2 = _FakeDaveVC({1234: 999},
+                     _FakeDaveConn(dave=0, session=_d_session2))
+_d_dec2 = VC.DaveAwareDecryptor(_d_vc2, _d_classic2, bump=_d_bump2)
+check("dave inactive: classic result, davey never touched",
+      _d_dec2.decrypt_rtp(_FakeRTPPacket(1234)) == b"MLS-FRAME"
+      and _d_session2.decrypt_calls == []
+      and _d_counts2.get("dave_classic_ok") == 1)
+
+# No connection at all: classic path, never raises.
+_d_counts3, _d_bump3 = _dave_counts()
+_d_vc3 = _FakeDaveVC({1234: 999}, None)
+_d_dec3 = VC.DaveAwareDecryptor(_d_vc3, _FakeClassicDecryptor(),
+                                bump=_d_bump3)
+check("no connection: classic path, never raises",
+      _d_dec3.decrypt_rtp(_FakeRTPPacket(1234)) == b"MLS-FRAME"
+      and _d_counts3.get("dave_classic_ok") == 1)
+
+# Unknown SSRC: CryptoError (reader swallows it), classic never called.
+_d_counts4, _d_bump4 = _dave_counts()
+_d_classic4 = _FakeClassicDecryptor()
+_d_dec4 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1, session=_FakeDaveSession())),
+    _d_classic4, bump=_d_bump4)
+try:
+    _d_dec4.decrypt_rtp(_FakeRTPPacket(7777))
+    _d_unknown_ok = False
+except _TestCryptoError:
+    _d_unknown_ok = True
+check("dave unknown SSRC: CryptoError, classic never called",
+      _d_unknown_ok and _d_classic4.rtp_calls == []
+      and _d_counts4.get("dave_unknown_ssrc") == 1)
+
+# Session not ready: CryptoError, counted, classic result NOT returned.
+_d_counts5, _d_bump5 = _dave_counts()
+_d_dec5 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1,
+                              session=_FakeDaveSession(ready=False))),
+    _FakeClassicDecryptor(), bump=_d_bump5)
+try:
+    _d_dec5.decrypt_rtp(_FakeRTPPacket(1234))
+    _d_notready_ok = False
+except _TestCryptoError:
+    _d_notready_ok = True
+check("dave session not ready: CryptoError, counted",
+      _d_notready_ok and _d_counts5.get("dave_decrypt_fail") == 1)
+
+# Davey decrypt raises + passthrough OFF: CryptoError, MLS bytes are
+# NEVER returned as opus (that is what poisoned the decoder before).
+_d_counts6, _d_bump6 = _dave_counts()
+_d_dec6 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1,
+                              session=_FakeDaveSession(fail=True))),
+    _FakeClassicDecryptor(), bump=_d_bump6)
+try:
+    _d_out6 = _d_dec6.decrypt_rtp(_FakeRTPPacket(1234))
+    _d_fail_ok = False
+except _TestCryptoError:
+    _d_fail_ok = True
+    _d_out6 = None
+check("dave decrypt failure: CryptoError, MLS bytes never returned",
+      _d_fail_ok and _d_out6 is None
+      and _d_counts6.get("dave_decrypt_fail") == 1)
+
+# Davey decrypt raises + passthrough ON: genuinely unencrypted classic
+# opus is returned as-is.
+_d_counts7, _d_bump7 = _dave_counts()
+_d_dec7 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1, session=_FakeDaveSession(
+                    fail=True, passthrough=True))),
+    _FakeClassicDecryptor(), bump=_d_bump7)
+check("dave passthrough: classic frame returned when decrypt fails",
+      _d_dec7.decrypt_rtp(_FakeRTPPacket(1234)) == b"MLS-FRAME"
+      and _d_counts7.get("dave_classic_ok") == 1)
+
+# Session is looked up fresh every packet: swapping the session (as a
+# reconnect does) means the NEW session decrypts from then on.
+_d_counts8, _d_bump8 = _dave_counts()
+_d_sess_a = _FakeDaveSession(result=b"OPUS-A")
+_d_sess_b = _FakeDaveSession(result=b"OPUS-B")
+_d_conn8 = _FakeDaveConn(dave=1, session=_d_sess_a)
+_d_dec8 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999}, _d_conn8),
+    _FakeClassicDecryptor(), bump=_d_bump8)
+_d_out8a = _d_dec8.decrypt_rtp(_FakeRTPPacket(1234))
+_d_conn8.dave_session = _d_sess_b
+_d_out8b = _d_dec8.decrypt_rtp(_FakeRTPPacket(1234))
+check("dave session looked up fresh per packet (reconnect-safe)",
+      _d_out8a == b"OPUS-A" and _d_out8b == b"OPUS-B"
+      and _d_sess_a.decrypt_calls != [] and _d_sess_b.decrypt_calls != [])
+
+# update_secret_key delegates to the classic decryptor.
+_d_classic9 = _FakeClassicDecryptor()
+_d_dec9 = VC.DaveAwareDecryptor(_FakeDaveVC({}, None), _d_classic9)
+_d_dec9.update_secret_key(b"new-key")
+check("dave decryptor delegates update_secret_key to classic",
+      _d_classic9.keys == [b"new-key"])
+
+# RTCP under DAVE: classic first, then davey on the body.
+_d_counts10, _d_bump10 = _dave_counts()
+_d_classic10 = _FakeClassicDecryptor()
+_d_sess10 = _FakeDaveSession(result=b"PLAIN-RTCP")
+_d_dec10 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({12345: 999},
+                _FakeDaveConn(dave=1, session=_d_sess10)),
+    _d_classic10, bump=_d_bump10)
+_d_rtcp = _d_dec10.decrypt_rtcp(b"raw-rtcp-datagram")
+check("dave rtcp: header kept, body davey-decrypted",
+      _d_rtcp == b"\x80\xc8\x00\x06" + _struct.pack(">I", 12345)
+      + b"PLAIN-RTCP")
+
+# RTCP davey failure: classic result returned, counted, never raised.
+_d_counts11, _d_bump11 = _dave_counts()
+_d_classic11 = _FakeClassicDecryptor()
+_d_dec11 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({12345: 999},
+                _FakeDaveConn(dave=1,
+                              session=_FakeDaveSession(fail=True))),
+    _d_classic11, bump=_d_bump11)
+check("dave rtcp failure: classic result returned, never raised",
+      _d_dec11.decrypt_rtcp(b"raw") == _d_classic11.rtcp_result
+      and _d_counts11.get("dave_rtcp_fail") == 1)
+check("dave rtcp inactive: classic result, davey never touched",
+      VC.DaveAwareDecryptor(
+          _FakeDaveVC({12345: 999},
+                      _FakeDaveConn(dave=0,
+                                    session=_FakeDaveSession())),
+          _FakeClassicDecryptor()).decrypt_rtcp(b"raw")
+      == _d_classic11.rtcp_result)
+
+
+class _FakeReader3:
+    def __init__(self, active=True, error=None, decryptor=None):
+        self.active = active
+        self.error = error
+        self.decryptor = decryptor
+
+
+class _FakeVC3:
+    """Fake VoiceRecvClient whose listen() builds a reader, like the real one."""
+    def __init__(self, conn=None):
+        self._connection = conn if conn is not None else _FakeConn()
+        self._reader = None
+        self._listening = False
+        self.channel = _ch
+
+    def is_connected(self):
+        return True
+
+    def is_listening(self):
+        return self._listening
+
+    def stop_listening(self):
+        self._listening = False
+
+    def listen(self, sink):
+        self._listening = True
+        self._reader = _FakeReader3(decryptor=_FakeClassicDecryptor())
+
+
+# _install_dave_decryptor swaps the classic decryptor, idempotently.
+_mgr_inst = VC.VoiceChat(_fbot)
+_vc_inst = _FakeVC3()
+_vc_inst._reader = _FakeReader3(decryptor=_FakeClassicDecryptor())
+_first = _mgr_inst._install_dave_decryptor(_guild, _vc_inst)
+_wrapped = _vc_inst._reader.decryptor
+_second = _mgr_inst._install_dave_decryptor(_guild, _vc_inst)
+check("install swaps classic decryptor for dave-aware one",
+      _first is True
+      and isinstance(_wrapped, VC.DaveAwareDecryptor)
+      and isinstance(_wrapped.classic, _FakeClassicDecryptor))
+check("install is idempotent (same wrapper kept)",
+      _second is True and _vc_inst._reader.decryptor is _wrapped)
+_mgr_inst2 = VC.VoiceChat(_fbot)
+_vc_noreader = _FakeVC2(_ch)
+_vc_noreader._reader = None
+check("install with no reader returns False",
+      _mgr_inst2._install_dave_decryptor(_guild, _vc_noreader) is False)
+
+# _ensure_listening installs the wrapper on a fresh listen.
+_mgr_ens = VC.VoiceChat(_fbot)
+_vc_ens = _FakeVC3()
+_mgr_ens._ensure_listening(_guild, _vc_ens)
+check("_ensure_listening installs the dave-aware decryptor",
+      isinstance(_vc_ens._reader.decryptor, VC.DaveAwareDecryptor)
+      and _mgr_ens._counters["sink_attaches"] == 1)
+# Already listening: re-running still installs (no classic left behind).
+_vc_ens._reader.decryptor = _FakeClassicDecryptor()
+_mgr_ens._ensure_listening(_guild, _vc_ens)
+check("already-listening re-run still installs the decryptor",
+      isinstance(_vc_ens._reader.decryptor, VC.DaveAwareDecryptor))
+
+# status() carries the new DAVE fields + the decryptor flag.
+_mgr_st = VC.VoiceChat(_fbot)
+_vc_st = _FakeVC2(_ch, conn=_FakeConn(dave=1),
+                  reader=_FakeReader3(
+                      decryptor=VC.DaveAwareDecryptor(
+                          _FakeDaveVC({}, None),
+                          _FakeClassicDecryptor())))
+_mgr_st._vcs[111] = _vc_st
+_st = _mgr_st.status()
+check("status carries dave decrypt counters + decryptor flag",
+      all(k in _st for k in ("dave_decrypt_ok", "dave_decrypt_fail",
+                             "dave_unknown_ssrc", "dave_classic_ok",
+                             "dave_rtcp_fail"))
+      and _st["dave_decryptor"] is True)
+check("module status() (no manager) carries the dave fields too",
+      all(k in VC.status() for k in ("dave_decrypt_ok",
+                                      "dave_decrypt_fail",
+                                      "dave_unknown_ssrc",
+                                      "dave_classic_ok",
+                                      "dave_rtcp_fail")))
+
+# keepalive accepts the new fields (set_status filters unknown keys).
+import keepalive as _KA
+_KA.set_status(dave_decrypt_ok=7, dave_decrypt_fail=2,
+               dave_unknown_ssrc=1, dave_classic_ok=3,
+               dave_rtcp_fail=0, dave_decryptor=True)
+check("keepalive _status accepts the new dave fields",
+      _KA._status["dave_decrypt_ok"] == 7
+      and _KA._status["dave_decrypt_fail"] == 2
+      and _KA._status["dave_unknown_ssrc"] == 1
+      and _KA._status["dave_classic_ok"] == 3
+      and _KA._status["dave_rtcp_fail"] == 0
+      and _KA._status["dave_decryptor"] is True)
+
 # ---------------------------------------------------------------- agent keys count
 print("== agent keys count ==")
 for _k in list(G.AGENT_KEY_ENV.values()):
