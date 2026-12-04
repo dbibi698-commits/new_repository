@@ -25,12 +25,22 @@ their agent. A message with no agent name gets no agent reply.
 VOICE (real-human voice chat, see voice_chat.py): the bot JOINS the
 server's General voice channel on startup and STAYS there, listens to
 real speech and replies BY VOICE — only the agent whose name is called
-speaks, in their own voice, in 1-3 short sentences. Voice is ON by
-default; only VOICE_ENABLED=0 turns it off.
+speaks, in their OWN voice (Kore/Aoede/Sulafat/Leda/Callirrhoe/Zephyr —
+six different voices), with an instant cached ack first (<1s) and a
+short spoken summary; the FULL work product goes to the agents text
+channel too. Each agent answers with its OWN Gemini key (separate
+brain). Voice is ON by default; only VOICE_ENABLED=0 turns it off.
+Audio on Render is pip-only (imageio-ffmpeg + build_opus.py) — NEVER
+apt-get, it fails on Render's native Python build.
 
 Env vars (see .env.example):
   DISCORD_TOKEN   (required)  bot token from discord.com/developers
-  GEMINI_API_KEY  (required)  user's own free Gemini key (AI Studio)
+  GEMINI_API_KEY  (required)  user's own free Gemini key (AI Studio) —
+                              shared key: voice-understand (ears) + fallback
+  GEMINI_API_KEY_<AGENT> (optional, one per agent: RESEARCH, SCRIPT,
+                              VOICE, VISUAL, EDITOR, DM) — each agent's own
+                              key (separate brain); falls back to the shared
+                              key when not set
   CHANNEL_ID      (optional)  text channel id for the agents (else auto)
   VOICE_ENABLED   (optional)  "0" = voice off (default: on)
   VOICE_CHANNEL_ID (optional) pin a voice channel id (else #general)
@@ -45,10 +55,11 @@ import time
 import discord
 from discord.ext import commands
 
-from gemini import GeminiError, generate_text
+from gemini import GeminiError, count_agent_keys_set, generate_text
 from keepalive import set_status as set_health_status, start_keepalive
 from personas import AGENTS, BY_KEY
 from routing import REEL_CHAIN, agents_list_text, clean_question, detect_agent
+import scheduler
 import voice_chat
 
 # ---------------------------------------------------------------- config
@@ -146,6 +157,8 @@ else:
           "Message Content intents in discord.com/developers for name-call "
           "+ join greetings")
 set_health_status(mode=MODE)
+# How many per-agent keys are set (count only — values never leave env).
+set_health_status(agent_keys_set=count_agent_keys_set())
 
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 bot.remove_command("help")
@@ -227,13 +240,37 @@ async def send_as_agent(channel, agent, content):
             print(f"[send] plain fallback also failed ({exc2})")
 
 
+async def dm_boss(member, text, fallback_channel=None):
+    """DM the boss (the user) — short, only when actually needed.
+
+    Used when an agent needs something: a scheduled task is due/ready,
+    or a scheduled task failed. Returns True when the DM was sent.
+    If DMs are closed, tags them in fallback_channel instead (no spam —
+    one message either way). Never raises.
+    """
+    try:
+        await member.send(text)
+        return True
+    except Exception as exc:
+        print(f"[dm] DM to {member} failed ({exc}) — channel fallback")
+        if fallback_channel is not None:
+            try:
+                await fallback_channel.send(f"{member.mention} {text}")
+            except Exception as exc2:
+                print(f"[dm] channel fallback also failed ({exc2})")
+        return False
+
+
 async def ask_agent(channel, agent, question):
-    """Ask Gemini with the agent's persona, reply as that agent."""
+    """Ask Gemini with the agent's persona, reply as that agent.
+
+    Uses the agent's OWN key (separate brain per agent).
+    """
     question = question or "Introduce yourself briefly and ask what I need."
     try:
         async with channel.typing():
             reply, _model = await asyncio.to_thread(
-                generate_text, question, agent.system)
+                generate_text, question, agent.system, agent_key=agent.key)
     except GeminiError as exc:
         reply = f"⚠️ {exc}"
     except Exception as exc:
@@ -297,19 +334,22 @@ async def on_voice_state_update(member, before, after):
         print(f"[voice-join] {member} joined voice #{after.channel.name}")
         await greet_member(member.guild, member, kind="voice")
         # Spoken greeting — only if the member joined the channel the bot
-        # is sitting in. The bot stays in General voice, never chases.
+        # is sitting in, and at most once per user per 10 minutes (no
+        # spam on connection flaps). ONE agent greets, rotating, in its
+        # OWN voice — the bot stays in General voice, never chases.
         try:
             manager = voice_chat.get_manager(bot)
-            if manager is not None and manager.is_in_channel(
-                    member.guild, after.channel):
+            if (manager is not None and manager.is_in_channel(
+                    member.guild, after.channel)
+                    and manager.should_greet(member.guild.id, member.id)):
+                agent = manager.pick_greet_agent(member.guild.id)
                 spoken = await manager.play_text(
                     member.guild,
-                    "Namaste! Editz Agents team ekhane. Research, Script, "
-                    "Voice, Visual, Editor, DM — jaar naam dhore dakbe, "
-                    "sei uttor dibe!",
-                    "Aoede",
+                    agent.voice_greet.format(mention=member.display_name),
+                    agent.voice,
+                    agent_key=agent.key,
                 )
-                print(f"[voice-greet] spoken={spoken}")
+                print(f"[voice-greet] spoken={spoken} by {agent.name}")
         except Exception as exc:
             print(f"[voice-greet] error: {exc}")
 
@@ -318,6 +358,9 @@ async def on_voice_state_update(member, before, after):
 async def on_ready():
     print(f"[ready] logged in as {bot.user} (id {bot.user.id})")
     print(f"[ready] in {len(bot.guilds)} server(s)")
+    print(f"[ready] per-agent Gemini keys set: "
+          f"{count_agent_keys_set()}/6 (shared key fallback when missing)")
+    set_health_status(agent_keys_set=count_agent_keys_set())
     await bot.change_presence(activity=discord.Game(
         name="6 agents • naam dhore dako 🎙️"))
     # Join General voice and stay there. Voice must never break startup
@@ -327,6 +370,14 @@ async def on_ready():
         set_health_status(**voice_chat.status())
     except Exception as exc:
         print(f"[voice] start failed (text still works): {exc}")
+    # Scheduler loop (due schedules -> post + DM the boss). Guarded.
+    try:
+        if not getattr(bot, "_scheduler_started", False):
+            bot._scheduler_started = True
+            asyncio.create_task(scheduler.scheduler_loop(bot))
+            print("[schedule] scheduler loop started")
+    except Exception as exc:
+        print(f"[schedule] loop start failed: {exc}")
 
 
 # ---------------------------------------------------------------- messages: call by name
@@ -398,11 +449,64 @@ async def cmd_help(ctx):
         "Commands:\n"
         "`!agents` — 6 agent-er list\n"
         "`!reel <topic>` — full One-Reel Flow (6 agents, ekbar-e)\n"
+        "`!schedule <time> <task>` — schedule koro (jemon: "
+        "`!schedule tomorrow 10:00 Research Agent, 5 idea dao`)\n"
+        "`!schedule list` — pending schedules\n"
+        "`!schedule cancel <id>` — cancel koro\n"
         "`!greet` — team greeting abar\n"
         "`!help` — ei help-ta\n\n"
         "Server-e join korlei / voice channel-e dhuklei team nije theke "
         "greet korbe. 🎉"
     )
+
+
+@bot.command(name="schedule")
+async def cmd_schedule(ctx, *, args: str = ""):
+    """Schedule work: `!schedule tomorrow 10:00 <task>`.
+
+    At that time the assigned agent prepares the result, posts it in
+    the channel, and DMs the boss. `!schedule list` / `!schedule cancel
+    <id>` manage pending schedules. Honest limit: the bot never
+    auto-uploads to Instagram/Facebook/YouTube — it prepares + posts
+    in Discord and reminds the boss; the upload is theirs to do.
+    """
+    args = (args or "").strip()
+    low = args.lower()
+    if low in ("list", "show", ""):
+        pending = scheduler.list_pending(ctx.guild.id if ctx.guild else None)
+        if not pending:
+            await ctx.send("📅 Kono pending schedule nei. "
+                           "Banao: `!schedule tomorrow 10:00 <task>`")
+            return
+        lines = ["📅 **Pending schedules:**"]
+        for e in pending:
+            lines.append(f"• `{e['id']}` — {scheduler.format_run_at(e)} — "
+                         f"{e.get('agent_key', '?')} — {e.get('task', '')[:80]}")
+        await ctx.send("\n".join(lines))
+        return
+    if low.startswith("cancel "):
+        sid = args.split(None, 1)[1].strip()
+        ok = scheduler.cancel_schedule(sid, user_id=ctx.author.id)
+        await ctx.send("✅ Schedule cancel kore dilam." if ok else
+                       "⚠️ Oi id-r kono pending schedule pelam na.")
+        return
+    run_at, task = scheduler.parse_time_spec(args)
+    if run_at is None or not task:
+        await ctx.send(
+            "⏰ Time-ta bujhlam na — jemon:\n"
+            "`!schedule tomorrow 10:00 Research Agent, 5 idea dao`\n"
+            "`!schedule in 30m Script Agent, script likho`\n"
+            "`!schedule 18:30 Visual Agent, Flow prompt dao`")
+        return
+    agent = detect_agent(task) or BY_KEY["research"]
+    entry = scheduler.add_schedule(
+        ctx.guild.id if ctx.guild else 0, ctx.channel.id, ctx.author.id,
+        agent.key, task, run_at)
+    await ctx.send(
+        f"✅ Schedule kore dilam — **{scheduler.format_run_at(entry)}** "
+        f"`{agent.name}` kaj-ta prepare kore ei channel-e post korbe, "
+        f"ar tomake DM korbe. (id: `{entry['id']}`)\n"
+        "Mone rakho: upload/post-ta tumi korbe — ami auto-upload kori na.")
 
 
 @bot.command(name="greet")

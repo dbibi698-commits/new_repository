@@ -4,13 +4,23 @@ Gemini client (plain REST, no extra SDK).
 
 Models (same as the Editz Agents Android app v1.1.0):
   Text: gemini-3.8-flash  -> fallback gemini-3.5-flash-lite
+  Voice understand: gemini-3.5-flash-lite FIRST (fastest — speed matters
+    for a live voice turn) -> fallback gemini-3.8-flash
   TTS:  gemini-3.8-flash-tts -> fallback gemini-3.1-flash-tts-preview
 
 IMPORTANT: gemini-3.8-flash REJECTS temperature / top_p / top_k — the
 request body contains ONLY maxOutputTokens (plus responseModalities /
 speechConfig for TTS). The old gemini-2.0-flash is retired (404).
 
-Key comes from env GEMINI_API_KEY only — never baked in, never logged.
+SEPARATE BRAIN PER AGENT: each agent has its OWN Gemini API key, from
+env GEMINI_API_KEY_<AGENT> (RESEARCH, SCRIPT, VOICE, VISUAL, EDITOR,
+DM). Every call that produces an agent's words — text replies, reply
+generation for voice turns, TTS — uses ONLY that agent's key. A missing
+per-agent key falls back to the shared GEMINI_API_KEY so nothing breaks.
+The voice-understand call is the one exception: it is the bot's EARS
+(transcribe + route), run before any agent is known, so it uses the
+shared key; the reply itself is always generated with the called
+agent's own key. Keys come from env only — never baked in, never logged.
 """
 
 import base64
@@ -22,16 +32,38 @@ import requests
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+VOICE_UNDERSTAND_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview"]
 TIMEOUT = 60
 AUDIO_TIMEOUT = 90
+
+# agent key -> its own API-key env var (falls back to GEMINI_API_KEY).
+AGENT_KEY_ENV = {
+    "research": "GEMINI_API_KEY_RESEARCH",
+    "script": "GEMINI_API_KEY_SCRIPT",
+    "voice": "GEMINI_API_KEY_VOICE",
+    "visual": "GEMINI_API_KEY_VISUAL",
+    "editor": "GEMINI_API_KEY_EDITOR",
+    "dm": "GEMINI_API_KEY_DM",
+}
 
 
 class GeminiError(Exception):
     pass
 
 
-def _api_key():
+def _api_key(agent_key=None):
+    """The key for one agent (its own), else the shared key.
+
+    agent_key is the agent's key ("research", "script", ...). A missing
+    or empty per-agent key falls back to GEMINI_API_KEY.
+    """
+    if agent_key:
+        env_name = AGENT_KEY_ENV.get(agent_key)
+        if env_name:
+            own = os.environ.get(env_name, "").strip()
+            if own:
+                return own
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise GeminiError(
@@ -41,8 +73,14 @@ def _api_key():
     return key
 
 
-def _post(model, body):
-    url = f"{API_BASE}/{model}:generateContent?key={_api_key()}"
+def count_agent_keys_set():
+    """How many per-agent keys are set (count only, never values)."""
+    return sum(1 for env in AGENT_KEY_ENV.values()
+               if os.environ.get(env, "").strip())
+
+
+def _post(model, body, agent_key=None):
+    url = f"{API_BASE}/{model}:generateContent?key={_api_key(agent_key)}"
     resp = requests.post(url, json=body, timeout=TIMEOUT)
     return resp
 
@@ -55,8 +93,12 @@ def _extract_text(resp_json):
         return ""
 
 
-def generate_text(prompt, system_prompt=""):
-    """Return (text, model_used). Raises GeminiError on failure."""
+def generate_text(prompt, system_prompt="", agent_key=None):
+    """Return (text, model_used). Raises GeminiError on failure.
+
+    agent_key: the agent whose brain answers ("research", ...). Its own
+    key is used; missing per-agent key falls back to the shared key.
+    """
     full_prompt = (system_prompt + "\n\nUser: " + prompt) if system_prompt else prompt
     body = {
         "contents": [{"parts": [{"text": full_prompt}]}],
@@ -66,7 +108,7 @@ def generate_text(prompt, system_prompt=""):
     last_error = "unknown error"
     for model in TEXT_MODELS:
         try:
-            resp = _post(model, body)
+            resp = _post(model, body, agent_key=agent_key)
         except requests.RequestException as exc:
             last_error = f"network error: {exc}"
             continue
@@ -88,15 +130,18 @@ def generate_text(prompt, system_prompt=""):
 
 
 def understand_voice(audio_wav_bytes, agent_lines):
-    """One call: transcribe voice audio AND draft the reply.
+    """EARS ONLY: transcribe voice audio AND say which agent was called.
 
     `agent_lines` is a list of "Name — one-line job" strings for the 6
-    agents. Returns (transcript, agent_name_or_None, reply_text).
+    agents. Returns (transcript, agent_name_or_None).
     - transcript: exactly what the person said ("" if unintelligible).
     - agent_name: the full agent name the person called, or None.
-    - reply_text: a SHORT reply (1-3 sentences) as that agent, "" if no
-      agent was called.
-    On any failure returns ("", None, "") — the caller then stays silent
+    The REPLY is deliberately NOT drafted here: it is generated
+    afterwards with the called agent's OWN key (separate brain per
+    agent), using the local detect_agent() result as authoritative.
+    Uses the shared key (no agent is known yet at this step) and the
+    fastest model first (3.5-flash-lite -> 3.8-flash) for a quick turn.
+    On any failure returns ("", None) — the caller then stays silent
     instead of guessing. Raises GeminiError only when the key is missing
     or every model rejects the request (so the caller can log it).
     """
@@ -107,24 +152,18 @@ def understand_voice(audio_wav_bytes, agent_lines):
         "First transcribe EXACTLY what they said (same language as spoken, "
         "usually Hinglish/Bangla). Then check whether they called one of "
         "these agents by name:\n" + agents_text + "\n"
-        "If they called one by name, reply AS that agent: 1-3 short "
-        "sentences, warm and natural like a real friend talking, in the "
-        "same language the person spoke. No lecture, no lists, no blabber. "
-        "If they did NOT call any agent by name, set agent to null and "
-        "reply to an empty string. "
         "Return ONLY this JSON, no other text: "
-        '{"transcript": "...", "agent": "Research Agent" or null, '
-        '"reply": "..."}'
+        '{"transcript": "...", "agent": "Research Agent" or null}'
     )
     body = {
         "contents": [{"parts": [
             {"inlineData": {"mimeType": "audio/wav", "data": b64}},
             {"text": instruction},
         ]}],
-        "generationConfig": {"maxOutputTokens": 600},
+        "generationConfig": {"maxOutputTokens": 300},
     }
     last_error = "unknown error"
-    for model in TEXT_MODELS:
+    for model in VOICE_UNDERSTAND_MODELS:
         try:
             url = f"{API_BASE}/{model}:generateContent?key={_api_key()}"
             resp = requests.post(url, json=body, timeout=AUDIO_TIMEOUT)
@@ -138,23 +177,23 @@ def understand_voice(audio_wav_bytes, agent_lines):
             last_error = f"{model}: HTTP {resp.status_code}"
             raise GeminiError(last_error)
         text = _extract_text(resp.json())
-        transcript, agent_name, reply = _parse_voice_json(text)
-        if transcript or reply:
-            return transcript, agent_name, reply
+        transcript, agent_name = _parse_voice_json(text)
+        if transcript:
+            return transcript, agent_name
         last_error = f"{model}: empty/unparseable reply"
     # All models failed or gave nothing usable — stay silent, don't guess.
     print(f"[gemini] voice understand failed ({last_error})")
-    return "", None, ""
+    return "", None
 
 
 def _parse_voice_json(text):
-    """Parse {"transcript":..., "agent":..., "reply":...} from model text.
+    """Parse {"transcript":..., "agent":...} from model text.
 
-    Returns (transcript, agent_name_or_None, reply). Lenient: strips
-    ```json fences and falls back to regex field extraction.
+    Returns (transcript, agent_name_or_None). Lenient: strips ```json
+    fences and falls back to regex field extraction.
     """
     if not text:
-        return "", None, ""
+        return "", None
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
@@ -166,7 +205,6 @@ def _parse_voice_json(text):
                 str(data.get("transcript") or "").strip(),
                 (str(data.get("agent")).strip()
                  if data.get("agent") else None),
-                str(data.get("reply") or "").strip(),
             )
     except (ValueError, TypeError, AttributeError):
         pass
@@ -183,11 +221,14 @@ def _parse_voice_json(text):
     transcript = _field("transcript")
     agent_raw = _field("agent")
     agent_name = agent_raw.strip() if agent_raw and agent_raw != "null" else None
-    return transcript, agent_name, _field("reply")
+    return transcript, agent_name
 
 
-def generate_speech(text, voice="Aoede"):
-    """Text -> spoken audio bytes (MP3). Returns (bytes, model_used) or (None, error)."""
+def generate_speech(text, voice="Aoede", agent_key=None):
+    """Text -> spoken audio bytes (MP3). Returns (bytes, model_used) or (None, error).
+
+    agent_key: the agent speaking — its own key is used for the TTS call.
+    """
     body = {
         "contents": [{"parts": [{"text": text}]}],
         "generationConfig": {
@@ -199,7 +240,7 @@ def generate_speech(text, voice="Aoede"):
     }
     for model in TTS_MODELS:
         try:
-            resp = _post(model, body)
+            resp = _post(model, body, agent_key=agent_key)
         except requests.RequestException:
             continue
         if resp.status_code in (404, 400):

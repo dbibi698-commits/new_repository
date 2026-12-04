@@ -1,17 +1,34 @@
 # Render — free web service. The bot runs here 24/7 (see README for the
 # free-tier sleep rule + how to keep it awake with UptimeRobot).
-# Voice needs ffmpeg (speaking) + libopus0 (voice receive/send) from apt.
+# Voice needs ffmpeg (speaking) + libopus (voice receive/send). Render's
+# native Python build CANNOT run apt-get (it fails), so both come pip-only:
+# imageio-ffmpeg (static ffmpeg binary, requirements.txt) and build_opus.py
+# (downloads the Debian libopus0 .deb and extracts libopus.so.0).
 services:
   - type: web
     name: editz-agents-discord
     env: python
     plan: free
-    buildCommand: apt-get update && apt-get install -y ffmpeg libopus0 && pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python build_opus.py
     startCommand: python bot.py
     envVars:
       - key: DISCORD_TOKEN
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      # One key per agent (separate brain per agent). Each falls back to
+      # the shared GEMINI_API_KEY when its own key is not set.
+      - key: GEMINI_API_KEY_RESEARCH
+        sync: false
+      - key: GEMINI_API_KEY_SCRIPT
+        sync: false
+      - key: GEMINI_API_KEY_VOICE
+        sync: false
+      - key: GEMINI_API_KEY_VISUAL
+        sync: false
+      - key: GEMINI_API_KEY_EDITOR
+        sync: false
+      - key: GEMINI_API_KEY_DM
         sync: false
       - key: CHANNEL_ID
         sync: false

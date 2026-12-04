@@ -18,7 +18,7 @@ DICEBEAR = "https://api.dicebear.com/9.x/bottts-neutral/png?seed={seed}&size=128
 
 class Agent:
     def __init__(self, key, name, emoji, color, seed, voice, role, system,
-                 greeting, welcome_back):
+                 greeting, welcome_back, voice_greet="", ack="Haan, bol."):
         self.key = key                    # "research"
         self.name = name                  # "Research Agent"
         self.emoji = emoji
@@ -28,6 +28,8 @@ class Agent:
         self.system = system              # system prompt for Gemini
         self.greeting = greeting          # server-join greeting (has {mention})
         self.welcome_back = welcome_back  # voice-channel-join greeting
+        self.voice_greet = voice_greet    # SPOKEN join greeting, own voice
+        self.ack = ack                    # instant voice ack, own voice
         env_avatar = os.environ.get("AVATAR_" + key.upper())
         self.avatar_url = env_avatar or DICEBEAR.format(seed=seed)
 
@@ -72,6 +74,11 @@ AGENTS = [
             "🔍 **Research Agent** ekhane! {mention} eshe geche — aaj ki trend "
             "cholche, dekhbo? Niche-ta bolo!"
         ),
+        voice_greet=(
+            "Hey {mention}! Ami Research Agent — trending idea lagle "
+            "naam dhore dako, ami ready!"
+        ),
+        ack="Haan, bol.",
     ),
     Agent(
         key="script",
@@ -95,6 +102,10 @@ AGENTS = [
             "✍️ **Script Agent** ready! {mention}, kon idea-ta script korbo? "
             "Bolo, hook diye likhe dicchi!"
         ),
+        voice_greet=(
+            "Hey {mention}! Ami Script Agent — hook wala script chai? Bolo!"
+        ),
+        ack="Hmm, bol.",
     ),
     Agent(
         key="voice",
@@ -119,6 +130,10 @@ AGENTS = [
             "🎙️ **Voice Agent** shunche! {mention}, script-ta dao — pause + tone "
             "diye voice-ready kore dicchi!"
         ),
+        voice_greet=(
+            "Hi {mention}! Ami Voice Agent — script-ta voice-ready korte bolo!"
+        ),
+        ack="Bol, shunche.",
     ),
     Agent(
         key="visual",
@@ -143,6 +158,10 @@ AGENTS = [
             "🎨 **Visual Agent** ekhane! {mention}, product-ta ki? Model shot + "
             "8 sec video-er prompt baniye dicchi!"
         ),
+        voice_greet=(
+            "Hello {mention}! Ami Visual Agent — Flow prompt chai? Bolo!"
+        ),
+        ack="Haan, bol.",
     ),
     Agent(
         key="editor",
@@ -166,6 +185,10 @@ AGENTS = [
             "🎬 **Editor Agent** ready! {mention}, raw video-ta kemon? Edit plan "
             "+ export settings baniye dicchi!"
         ),
+        voice_greet=(
+            "Hey {mention}! Ami Editor Agent — edit plan lagle bolo!"
+        ),
+        ack="Bol, shunche.",
     ),
     Agent(
         key="dm",
@@ -190,6 +213,10 @@ AGENTS = [
             "💬 **DM Agent** ekhane! {mention}, kon keyword-er DM setup chai? "
             "Auto-reply + DM text likhe dicchi!"
         ),
+        voice_greet=(
+            "Hi {mention}! Ami DM Agent — keyword DM setup chai? Bolo!"
+        ),
+        ack="Haan, bol.",
     ),
 ]
 

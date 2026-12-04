@@ -6,7 +6,9 @@ Render free web services need an HTTP port, and they sleep after ~15 min
 with no traffic. This serves:
   GET /       -> 200 "Editz Agents bot is running"
   GET /health -> 200 JSON {"status": "ok", "bot": ..., "voice_connected": ...,
-                          "voice_channel": ..., "mode": "full"|"limited"}
+                          "voice_channel": ..., "mode": "full"|"limited",
+                          "opus_loaded": ..., "ffmpeg": ..., "voice_recv": ...,
+                          "voice_selftest": "ok"|"fail"|"not_run"}
 
 Point a free UptimeRobot monitor at this URL every 5 minutes to keep the
 bot awake on the free tier. Runs in a background thread next to the bot.
@@ -19,7 +21,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _started = False
-_status = {"voice_connected": False, "voice_channel": None, "mode": "limited"}
+# NOTE: set_status() only accepts keys already present here — new /health
+# fields must be added to this dict first (voice capability flags are
+# published by voice_chat via set_status).
+_status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
+           "opus_loaded": False, "ffmpeg": None, "voice_recv": False,
+           "voice_selftest": "not_run", "agent_keys_set": 0}
 _status_lock = threading.Lock()
 
 

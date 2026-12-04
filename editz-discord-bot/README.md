@@ -54,14 +54,19 @@ manage kora user-er jonno jhamela — tai ei 1-bot + 6-webhook design.)
 ### Step 4 — Render-e host koro (free, 24h)
 1. Ei folder-er code GitHub-e push koro (ba Render-e **New → Web Service →
    Build from GitHub** diye ei repo select koro).
-   - **Build Command:** `pip install -r requirements.txt`
+   - **Build Command:** `pip install -r requirements.txt && python build_opus.py`
    - **Start Command:** `python bot.py`
    - **Plan:** Free
-2. Render → **Environment**-e 2-ta variable boshao:
+2. Render → **Environment**-e variable boshao:
    - `DISCORD_TOKEN` = Step 2-er token
-   - `GEMINI_API_KEY` = Step 3-er key
+   - `GEMINI_API_KEY` = Step 3-er key (shared key — voice-understand + fallback)
+   - (Optional, recommended) prottek agent-er NIJER key — alada brain:
+     `GEMINI_API_KEY_RESEARCH`, `GEMINI_API_KEY_SCRIPT`,
+     `GEMINI_API_KEY_VOICE`, `GEMINI_API_KEY_VISUAL`,
+     `GEMINI_API_KEY_EDITOR`, `GEMINI_API_KEY_DM`
+     (jekono agent-er key na thakle shared key use hobe.)
    (Optional: `CHANNEL_ID` = #editz-agents channel-er ID — right-click
-   channel → Copy Channel ID — ar `VOICE_ENABLED=1` voice greeting-er jonno.)
+   channel → Copy Channel ID — ar `VOICE_ENABLED=1` voice-er jonno.)
 3. **Deploy** → log-e `logged in as Editz Agents` dekhlei bot **online** ✅
    (Discord-e bot-er status green hobe.)
 
@@ -80,7 +85,12 @@ Render free plan ~15 min kono traffic na pele ghumiye jay. Tai:
 1. **Join greeting:** Server theke beriye abar join koro (ba onno kauke invite
    koro) → 6 agents ek-ek kore greet korbe. 🎉
 2. **Voice-join greeting:** voice channel-e dhoko → text channel-e team
-   greet korbe. (`VOICE_ENABLED=1` + ffmpeg thakle bot voice-e-o bolbe.)
+   greet korbe, ar bot voice-e-o ekta agent greet korbe (rotate kore,
+   nijer voice-e).
+3. **Voice chat:** General voice channel-e dhoko — bot okhane boshe ache.
+   Mukhe naam dhore dako (`Voice Agent, script-ta voice-ready koro`) →
+   sei agent-i voice-e uttor dibe (nijer voice-e), ar asol kaj-ta
+   (script/prompt/plan) text channel-e-o pathiye dibe.
 3. **Naam dhore dako:** `#editz-agents`-e likho:
    `Research Agent, fitness niche-e 5-ta reel idea dao`
    → sudhu Research Agent uttor dibe, nijer naam + avatar diye.
@@ -91,10 +101,15 @@ Render free plan ~15 min kono traffic na pele ghumiye jay. Tai:
 
 ## Honest limits (age theke jene rakho)
 
-- **Text reply first:** Discord-e agents TEXT-e kotha bole (Gemini diye).
-  Voice-channel-e bola (spoken greeting) code-e ache, kintu **optional +
-  default OFF** — Render free env-e `ffmpeg` nei, tai okhane voice cholbe
-  na. Voice chaile Docker deploy + ffmpeg lagbe, ba pore add kora jabe.
+- **Voice (General voice, 24/7):** bot General voice channel-e boshe
+  shone + bole — pip-only audio (imageio-ffmpeg + build_opus.py theke
+  libopus, apt-get lagena). **Discord-er niyom: 1-ta bot-i voice-e dhukte
+  pare** — 6 agents alada kore voice-e dhukte pare na; 1-ta bot-i prottek
+  agent-er NIJER voice-e (Kore/Aoede/Sulafat/Leda/Callirrhoe/Zephyr)
+  bole. Voice-e bolle choto summary shonabe, ar asol kaj-ta (idea/script/
+  prompt/plan/DM setup) text channel-e pathabe. `/health`-e
+  `opus_loaded` + `ffmpeg` + `voice_selftest` dekhe voice-er obostha
+  check kora jay.
 - **24h online = host-er upor:** Render free + UptimeRobot-e bot jagiye
   thake; Render kokhono restart korle bot 1–2 min-er jonno offline jete
   pare, tarpor nije theke abar online hoy. 100% guarantee chaile Render
@@ -108,8 +123,6 @@ Render free plan ~15 min kono traffic na pele ghumiye jay. Tai:
   nije korbe (app-er motoi niyom).
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
-- **Voice recognition nei:** Discord-e agents tomar voice shone na — text
-  likhe dakle uttor dey. (Phone app-er moto mic wake-word Discord-e nei.)
 - **Per-agent alada account noy:** 6 agents 1-ta bot-er webhook diye ashe —
   channel-e naam/avatar alada dekhay, kintu Discord-er member list-e 1-tai
   bot dekhabe (6-ta noy). 6-ta asol bot account chaile 6-ta token lagbe —
