@@ -351,6 +351,16 @@ async def _ambient_for_guild(guild_id, managers, now):
     if parsed is None:
         print("[agents] ambient gen unparseable — skipped")
         return
+    # Re-check BEFORE playing: a human may have joined while Gemini
+    # was generating. Ambient stops the moment the user joins — never
+    # play agent chatter over a human's arrival.
+    try:
+        for member in list(getattr(channel, "members", None) or []):
+            if not getattr(member, "bot", False):
+                print("[agents] ambient aborted — human joined mid-gen")
+                return
+    except Exception:
+        return
     line1, line2 = parsed
     try:
         if not await speaker_mgr.play_text(guild, line1, speaker.voice,

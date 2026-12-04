@@ -27,6 +27,7 @@ import base64
 import json
 import os
 import re
+import time
 
 import requests
 
@@ -35,6 +36,7 @@ TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 VOICE_UNDERSTAND_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts",
               "gemini-3.8-flash-tts"]
+IMAGE_MODEL = "gemini-2.0-flash-preview-image-generation"
 # NOTE: the documented Gemini TTS models are gemini-3.1-flash-tts-preview
 # and gemini-2.5-flash-preview-tts (checked 2026-12-04) — they go FIRST.
 # gemini-3.8-flash-tts is NOT in any Google documentation; it stays last
@@ -247,18 +249,22 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
             },
         },
     }
-    last_error = "TTS failed on all models"
+    # EVERY attempt is reported, not just the last one: live /health
+    # showed only "gemini-3.8-flash-tts: HTTP 429" and nobody could tell
+    # whether the first two models 404'd (unavailable) or also 429'd
+    # (quota) — that distinction decides the fix.
+    attempts = []
     for model in TTS_MODELS:
         try:
             resp = _post(model, body, agent_key=agent_key, timeout=timeout)
         except requests.RequestException as exc:
-            last_error = f"{model}: {exc}"
+            attempts.append(f"{model}: {exc}")
             continue
         if resp.status_code in (404, 400):
-            last_error = f"{model}: HTTP {resp.status_code}"
+            attempts.append(f"{model}: HTTP {resp.status_code}")
             continue
         if resp.status_code != 200:
-            last_error = f"{model}: HTTP {resp.status_code}"
+            attempts.append(f"{model}: HTTP {resp.status_code}")
             continue
         try:
             parts = resp.json()["candidates"][0]["content"]["parts"]
@@ -266,8 +272,140 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
                 data = part.get("inlineData", {}).get("data")
                 if data:
                     return base64.b64decode(data), model
-            last_error = f"{model}: 200 but no audio part"
+            attempts.append(f"{model}: 200 but no audio part")
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            last_error = f"{model}: bad response ({exc})"
+            attempts.append(f"{model}: bad response ({exc})")
             continue
-    return None, last_error
+    return None, "; ".join(attempts) if attempts else "TTS failed on all models"
+
+
+def generate_image(prompt, agent_key=None, timeout=60):
+    """Text -> image bytes (PNG/JPEG). Returns (bytes, model_used) or
+    (None, reason) — NEVER raises, and there is no fallback model.
+
+    NOTE: this model may 403 in this region — that is EXPECTED and the
+    caller handles it; do not work around it.
+    """
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+    }
+    try:
+        resp = _post(IMAGE_MODEL, body, agent_key=agent_key, timeout=timeout)
+    except GeminiError as exc:
+        return None, f"{IMAGE_MODEL}: {exc}"
+    except requests.RequestException as exc:
+        return None, f"{IMAGE_MODEL}: network error: {exc}"
+    if resp.status_code != 200:
+        return None, f"{IMAGE_MODEL}: HTTP {resp.status_code}"
+    try:
+        parts = resp.json()["candidates"][0]["content"]["parts"]
+        for part in parts:
+            data = part.get("inlineData", {}).get("data")
+            if data:
+                return base64.b64decode(data), IMAGE_MODEL
+        return None, f"{IMAGE_MODEL}: 200 but no image part"
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        return None, f"{IMAGE_MODEL}: bad response ({exc})"
+
+
+# ---------------------------------------------------------------- Veo 3.1 video (paid Track B)
+
+# Veo is an OPTIONAL PAID track: it works ONLY with a billing-enabled
+# key in GEMINI_API_KEY_VEO. There is NO fallback to the shared key —
+# if GEMINI_API_KEY_VEO is absent, Track B is simply unavailable.
+VEO_MODELS = {"lite": "veo-3.1-generate-preview",
+              "fast": "veo-3.1-fast-generate-preview"}
+VEO_COST_PER_SEC = {"lite": 0.05, "fast": 0.10}  # USD, 720p
+
+
+def veo_key_present():
+    """True when a Veo (billing-enabled) key is set."""
+    return bool(os.environ.get("GEMINI_API_KEY_VEO", "").strip())
+
+
+def _veo_key():
+    """The Veo key ONLY — never _api_key() (no shared-key fallback)."""
+    return os.environ.get("GEMINI_API_KEY_VEO", "").strip()
+
+
+def generate_video_clip(prompt, duration_seconds=8, model="lite",
+                        poll_interval=10, timeout=600):
+    """Text -> short video clip bytes (MP4). Returns (bytes, model_used)
+    or (None, reason) — NEVER raises.
+
+    Veo only makes 4/6/8-second clips, 9:16. Flow: :predict (starts a
+    long-running operation) -> poll the operation until done -> download
+    the video uri. NOTE: Veo uses :predict, NOT :generateContent.
+    """
+    veo_model = VEO_MODELS.get(model)
+    if veo_model is None:
+        return None, (f"unknown Veo model '{model}' — "
+                      "'lite' ba 'fast' dao.")
+    if duration_seconds not in (4, 6, 8):
+        return None, ("Veo clip 4, 6 ba 8 sec-er hoy — onno duration "
+                      "cholbe na.")
+    key = _veo_key()
+    if not key:
+        return None, ("GEMINI_API_KEY_VEO set kora nei — Veo (paid "
+                      "Track B) er jonno billing-enabled Gemini key lagbe.")
+    # Step 1: predict — start the long-running operation.
+    try:
+        resp = requests.post(
+            f"{API_BASE}/{veo_model}:predict?key={key}",
+            json={"instances": [{"prompt": prompt}],
+                  "parameters": {"aspectRatio": "9:16",
+                                 "durationSeconds": duration_seconds}},
+            timeout=60)
+    except requests.RequestException as exc:
+        return None, f"network error: {exc}"
+    if resp.status_code != 200:
+        return None, f"{veo_model}: HTTP {resp.status_code}"
+    try:
+        op_name = resp.json().get("name")
+    except (ValueError, AttributeError):
+        op_name = None
+    if not op_name:
+        return None, f"{veo_model}: no operation name in predict reply."
+    # Step 2: poll the operation until done (or timeout).
+    op_url = ("https://generativelanguage.googleapis.com/v1beta/"
+              f"{op_name}?key={key}")
+    deadline = time.monotonic() + timeout
+    video_uri = None
+    while True:
+        try:
+            resp = requests.get(op_url, timeout=30)
+        except requests.RequestException as exc:
+            return None, f"network error: {exc}"
+        if resp.status_code != 200:
+            return None, f"{veo_model}: HTTP {resp.status_code}"
+        try:
+            data = resp.json()
+        except ValueError:
+            return None, f"{veo_model}: bad operation reply."
+        if data.get("done"):
+            if data.get("error"):
+                err = data["error"]
+                msg = (err.get("message", str(err))
+                       if isinstance(err, dict) else str(err))
+                return None, f"Veo operation failed: {msg}"
+            try:
+                video_uri = (data["response"]["generatedVideos"][0]
+                             ["video"]["uri"])
+            except (KeyError, IndexError, TypeError):
+                return None, (f"{veo_model}: no video uri in "
+                              "operation result.")
+            break
+        if time.monotonic() >= deadline:
+            return None, ("Veo generation timeout (clip-ta toiri holo na) "
+                          "— ektu pore abar try koro.")
+        time.sleep(poll_interval)
+    # Step 3: download the video bytes.
+    sep = "&key=" if "?" in video_uri else "?key="
+    try:
+        resp = requests.get(video_uri + sep + key, timeout=120)
+    except requests.RequestException as exc:
+        return None, f"network error: {exc}"
+    if resp.status_code != 200:
+        return None, f"Veo download failed: HTTP {resp.status_code}"
+    return resp.content, veo_model

@@ -128,6 +128,70 @@ def addresses_bot(transcript):
     return False
 
 
+def ist_time_greeting(now=None):
+    """Time-of-day greeting in IST ("Good morning/afternoon/evening sir").
+
+    IST = UTC + 5:30. Morning is before noon, afternoon noon–5pm,
+    evening from 5pm. `now` is an epoch override (tests).
+    """
+    epoch = time.time() if now is None else now
+    ist = time.gmtime(epoch + 5 * 3600 + 30 * 60)
+    if ist.tm_hour < 12:
+        return "Good morning sir"
+    if ist.tm_hour < 17:
+        return "Good afternoon sir"
+    return "Good evening sir"
+
+
+def research_trending_context():
+    """Real YouTube Trending (India) titles for the Research Agent.
+
+    Returns a short prompt-ready string with the real trending titles,
+    or "" when the API call fails — the caller then falls back to
+    knowledge-based angles and says so plainly. Never raises, never
+    invents data.
+    """
+    try:
+        import social as _social
+        items = _social.fetch_youtube_trending_in(max_results=10)
+    except Exception as exc:
+        print(f"[voice] trending fetch failed ({exc}) — knowledge only")
+        return ""
+    if not items:
+        return ""
+    lines = ["Real YouTube Trending (India) RIGHT NOW — use these real "
+             "titles, do not invent trending data:"]
+    for i, item in enumerate(items, 1):
+        lines.append(f"{i}. {item.get('title', '?')} — "
+                     f"{item.get('channel', '?')} "
+                     f"({item.get('views', '?')} views)")
+    return "\n".join(lines)
+
+
+def generate_text_retry(prompt, system, agent_key=None):
+    """generate_text with ONE retry on transient failure.
+
+    Returns (text, error): text is "" when both attempts failed, and
+    error is the plain failure reason ("" on success). Never raises.
+    Every agent step uses this — retry once, then fail LOUD.
+    """
+    last_error = ""
+    for attempt in range(2):
+        try:
+            text, _model = generate_text(prompt, system,
+                                         agent_key=agent_key)
+        except Exception as exc:
+            last_error = str(exc)
+            text = ""
+        if text and text.strip():
+            return text.strip(), ""
+        if not last_error:
+            last_error = "empty reply"
+        print(f"[voice] generate_text attempt {attempt + 1}/2 failed "
+              f"({last_error})")
+    return "", last_error
+
+
 # ---------------------------------------------------------------- turn hub
 # Part 1 of the 6-bot build: ONE server, ALL agents in General voice.
 # Each agent runs its own bot (own VoiceChat) in the same channel, so
@@ -303,6 +367,7 @@ _ZERO_COUNTERS = {
     "udp_packets_seen": 0, "udp_last_seen_at": 0.0,
     "speaking_events_seen": 0,
     "sink_attaches": 0, "sink_reattaches": 0, "full_reconnects": 0,
+    "join_failures": 0,
     "reader_error": "", "last_frame_at": 0.0,
     # DAVE-aware decrypt (see DaveAwareDecryptor): how many RTP packets
     # were MLS-decrypted, how many failed, how many arrived for an
@@ -740,9 +805,10 @@ class ListenSink:
     take_finished() for utterances ended by silence.
     """
 
-    def __init__(self):
+    def __init__(self, on_frame=None):
         from discord.ext.voice_recv import BasicSink
         self._lock = threading.Lock()
+        self._on_frame = on_frame  # manager callback: a frame arrived
         self._buffers = {}  # user_id -> {"pcm": bytearray, "last": float}
         self._sink = BasicSink(self._on_audio)
         # Live-receive proof: every audio frame that reaches the sink.
@@ -769,6 +835,13 @@ class ListenSink:
                 self.frames_by_user[user.id] = \
                     self.frames_by_user.get(user.id, 0) + 1
                 self.last_frame_at = now
+                # Hearing proof: tell the manager a frame arrived, so
+                # a stale "connected, not listening" error clears.
+                if self._on_frame is not None:
+                    try:
+                        self._on_frame()
+                    except Exception:
+                        pass
                 buf = self._buffers.get(user.id)
                 if buf is None:
                     buf = self._buffers[user.id] = {
@@ -861,6 +934,8 @@ class VoiceChat:
         self._ffmpeg_ok = self._ffmpeg_path is not None
         self._ack_clips = {}    # agent key -> cached ack audio bytes
         self._ack_task = None
+        self._ack_reconciler_task = None
+        self._ack_reconcile_idx = 0  # round-robin over missing clips
         self._greet_index = {}  # guild_id -> next greeting agent index
         self._last_greet = {}   # (guild_id, user_id) -> timestamp
         self._selftest = "not_run"
@@ -906,6 +981,34 @@ class VoiceChat:
                     "%Y-%m-%d %H:%M:%S", time.gmtime())
         except Exception:
             pass
+
+    def _clear_error(self, *prefixes):
+        """Clear a STALE last_voice_error (never raises).
+
+        The error field is sticky by design (last error wins), but a
+        stale error lies: live, /health kept showing "watchdog:
+        connected, not listening" AFTER hearing had recovered
+        (audio_frames_received was climbing). Callers clear only the
+        error class they just proved wrong — a TTS success must not
+        hide a receive error and vice versa.
+        """
+        try:
+            with self._counter_lock:
+                cur = self._counters.get("last_voice_error") or ""
+                if cur and any(cur.startswith(p) for p in prefixes):
+                    self._counters["last_voice_error"] = ""
+                    self._counters["last_voice_error_at"] = ""
+        except Exception:
+            pass
+
+    def _clear_hearing_error(self):
+        """A real audio frame just arrived — hearing works.
+
+        Called from the sink (audio thread) on every frame; clears
+        only receive-side errors the frame disproves. Never raises.
+        """
+        self._clear_error("watchdog:",
+                          "speaking seen but zero audio frames")
 
     def note_voice_event(self):
         """A voice-state event arrived (someone joined/left voice)."""
@@ -1178,6 +1281,7 @@ class VoiceChat:
                 pass
         with self._counter_lock:
             counters = dict(self._counters)
+        counters["ack_clips_cached"] = len(self._ack_clips)
         counters["listening"] = listening
         counters["audio_frames_received"] = self._frames_total()
         # Last audio frame received (any user) — 0 means never.
@@ -1257,6 +1361,9 @@ class VoiceChat:
             self._watchdog_task = asyncio.create_task(self._watchdog())
         if self._ack_task is None:
             self._ack_task = asyncio.create_task(self._warm_ack_clips())
+        if self._ack_reconciler_task is None:
+            self._ack_reconciler_task = asyncio.create_task(
+                self._ack_reconciler_loop())
         if self._udp_keepalive_task is None:
             # Our own UDP keepalive (the library's sleeps ~83 min) —
             # keeps the NAT/session mapping alive so inbound RTP keeps
@@ -1333,10 +1440,20 @@ class VoiceChat:
         Staggered on purpose: seven managers warming at once 429s the
         shared Gemini project (live: every clip failed HTTP 429 at
         boot). Agent-bound managers wait their turn (agent index x
-        stagger_unit seconds); the Aigent manager warms first, with a
-        gap between clips (see _gen_ack_clips_sync). One retry pass
-        retry_delay seconds later recovers clips lost to a 429.
+        stagger_unit seconds) and warm ONLY their own clip. The Aigent
+        manager warms NOTHING at boot — it only needs the clips as a
+        fallback when an agent manager is missing, and warming all six
+        at once was the biggest single 429 contributor. The persistent
+        reconciler (_ack_reconciler_loop) fills every missing clip at
+        one per minute, forever, so a 429 at boot is a delay, not a
+        permanent loss. One retry pass retry_delay seconds later
+        recovers clips lost to a 429.
         """
+        if self.agent_key is None:
+            # Aigent manager: bulk warm-up skipped by design (see above).
+            print("[voice] ack warm-up skipped (Aigent manager — "
+                  "reconciler fills clips 1/min)")
+            return
         try:
             if self.agent_key is not None and stagger_unit:
                 try:
@@ -1364,6 +1481,52 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] ack warm-up failed ({exc})")
 
+    def _reconcile_one_ack_clip(self):
+        """Generate ONE missing ack clip (sync, one TTS call chain).
+
+        Returns True when a clip was cached. The reconciler loop calls
+        this once a minute: if the clip 429s, the next minute tries the
+        NEXT missing clip (round-robin), so one bad key/model can never
+        starve the others. Never raises.
+        """
+        try:
+            missing = [a for a in AGENTS
+                       if (self.agent_key is None
+                           or a.key == self.agent_key)
+                       and a.key not in self._ack_clips]
+            if not missing:
+                return False
+            agent = missing[self._ack_reconcile_idx % len(missing)]
+            self._ack_reconcile_idx += 1
+            audio = self._tts_sync(agent.ack, agent.voice,
+                                   agent_key=agent.key, timeout=25)
+            if audio:
+                self._ack_clips[agent.key] = audio
+                print(f"[voice] ack clip recovered for {agent.key}")
+                return True
+            return False
+        except Exception as exc:
+            print(f"[voice] ack reconcile failed: {exc}")
+            return False
+
+    async def _ack_reconciler_loop(self):
+        """Persistent ack-clip reconciler: one missing clip per minute.
+
+        The boot warm-up is one-shot — live it 429'd all 12 clips and
+        NOTHING retried for 19 minutes (tts_ok stayed 1, tts_failed 11),
+        so the bots could not ack at all until the next deploy. This
+        loop converges instead: one TTS call chain per minute, forever,
+        until every clip is cached. One call a minute cannot 429 the
+        project the way seven managers at boot did.
+        """
+        await asyncio.sleep(60)
+        while True:
+            try:
+                await asyncio.to_thread(self._reconcile_one_ack_clip)
+            except Exception as exc:
+                print(f"[voice] ack reconciler loop failed: {exc}")
+            await asyncio.sleep(60)
+
     def _tts_sync(self, text, voice, agent_key=None, timeout=60):
         """generate_speech with tts_ok/tts_failed counting (sync).
 
@@ -1382,6 +1545,10 @@ class VoiceChat:
             return None
         if audio:
             self._bump("tts_ok")
+            # A success proves the TTS path is healthy again — clear
+            # any stale TTS error (it must not hide behind the
+            # last-failure text while the bot is speaking fine).
+            self._clear_error("TTS")
             return audio
         self._bump("tts_failed")
         # Surface the real reason (model + status/timeout) instead of
@@ -1528,12 +1695,31 @@ class VoiceChat:
                     return vc
             except Exception:
                 pass
+            # DISCONNECT FIRST: discord.py keeps a voice client in its
+            # voice-client cache until disconnect()/cleanup() runs —
+            # dropping our reference without it leaves a zombie in the
+            # cache, and the next channel.connect() raises
+            # "Already connected to a voice channel" forever (live:
+            # Voice + Editor stranded out of voice while the watchdog
+            # retried every 30s). Best-effort, never raises.
+            try:
+                res = vc.disconnect(force=True)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                try:
+                    vc.cleanup()
+                except Exception:
+                    pass
             self._detach_udp_probe(guild.id)
             self._vcs.pop(guild.id, None)
             self._sinks.pop(guild.id, None)
         channel = self.find_voice_channel(guild)
         if channel is None:
             print(f"[voice] no joinable voice channel in {guild.name}")
+            self._set_error("voice join failed: no joinable voice "
+                            "channel")
+            self._bump("join_failures")
             return None
         try:
             from discord.ext.voice_recv import VoiceRecvClient
@@ -1542,6 +1728,10 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] connect failed #{channel.name} "
                   f"in {guild.name}: {exc}")
+            # Fail-loud in /health: a bot stuck out of voice must say
+            # WHY, or the next diagnosis is blind again.
+            self._set_error(f"voice join failed: {exc}")
+            self._bump("join_failures")
             return None
         self._vcs[guild.id] = vc
         self._connected_since[guild.id] = time.time()
@@ -1575,7 +1765,7 @@ class VoiceChat:
         except Exception:
             pass
         try:
-            sink = ListenSink()
+            sink = ListenSink(on_frame=self._clear_hearing_error)
             vc.listen(sink.sink)
             self._sinks[guild.id] = sink
             self._bump("sink_attaches")
@@ -1657,11 +1847,15 @@ class VoiceChat:
         if not self.should_greet(guild.id, member.id):
             return False
         agent = self.pick_greet_agent(guild.id)
+        # Time-of-day greeting in IST, then the agent's own line — ONE
+        # agent greets (round-robin), never all six at once.
+        day_greet = ist_time_greeting()
         spoken = False
         try:
             spoken = await self.play_text(
                 guild,
-                agent.voice_greet.format(mention=member.display_name),
+                f"{day_greet}! " + agent.voice_greet.format(
+                    mention=member.display_name),
                 agent.voice,
                 agent_key=agent.key,
             )
@@ -1679,7 +1873,8 @@ class VoiceChat:
             if ch is not None:
                 await send_as_agent(
                     ch, agent,
-                    agent.welcome_back.format(mention=member.mention))
+                    f"{day_greet}! " + agent.welcome_back.format(
+                        mention=member.mention))
                 self._bump("joins_greeted_text")
                 print(f"[voice-greet] text fallback greeting by "
                       f"{agent.name}")
@@ -1809,8 +2004,21 @@ class VoiceChat:
             print(f"[voice] disconnected from #{before.channel.name} "
                   f"in {guild.name} — will rejoin")
             self._detach_udp_probe(guild.id)
-            self._vcs.pop(guild.id, None)
+            _old_vc = self._vcs.pop(guild.id, None)
             self._sinks.pop(guild.id, None)
+            # Same zombie-cache rule as ensure_connected: a dropped
+            # vc must be disconnected/cleaned up, or the rejoin's
+            # channel.connect() raises "Already connected" forever.
+            if _old_vc is not None:
+                try:
+                    res = _old_vc.disconnect(force=True)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    try:
+                        _old_vc.cleanup()
+                    except Exception:
+                        pass
             self._push_status()
             if guild.id not in self._rejoin_pending:
                 self._rejoin_pending.add(guild.id)
@@ -1918,6 +2126,10 @@ class VoiceChat:
             self._reconcile_dave_session(guild)
         except Exception as exc:
             print(f"[voice] dave reconcile error: {exc}")
+        # Healthy pass: connection + sink + reader + WS all good —
+        # clear any stale watchdog error (it must not linger after
+        # the problem it named is gone).
+        self._clear_error("watchdog:")
 
     def _members_without_decryptor(self, vc, session):
         """Channel members in the MLS group but WITHOUT a decryptor.
@@ -2356,8 +2568,39 @@ class VoiceChat:
             await self._play_ack(guild, agent)
         except Exception as exc:
             print(f"[voice] ack error (kept going): {exc}")
+        # Progress narration (text): the ack already spoke, but the user
+        # also sees WHAT is being worked on — no silent gap while the
+        # full reply is generated (seconds, never literal milliseconds).
+        if work_kind:
+            try:
+                from bot import _target_channel, send_as_agent
+                _ch = await _target_channel(guild)
+                if _ch is not None:
+                    _label = {"reel": "reel banacche",
+                              "full": "kaj korche"}.get(work_kind,
+                                                       "kaj korche")
+                    await send_as_agent(
+                        _ch, agent, f"⏳ {agent.name} {_label}…")
+            except Exception as exc:
+                print(f"[voice] progress post failed: {exc}")
+        # Research "ekhon ki cholche": REAL YouTube Trending (India)
+        # titles go into the reply prompt — never invented live data.
+        trend_ctx = ""
+        if agent.key == "research" and (
+                work_kind or any(w in transcript.lower() for w in
+                                ("trend", "viral", "ekhon", "cholche"))):
+            try:
+                trend_ctx = await asyncio.to_thread(
+                    research_trending_context)
+            except Exception as exc:
+                print(f"[voice] trending context failed: {exc}")
         # Reply from the agent's OWN brain (own key), short + human-like.
         question = clean_question(transcript, agent) or transcript
+        if trend_ctx:
+            question = (trend_ctx + "\n\nUser: " + question + "\n\nShort "
+                        "spoken reply: the top-3 trending topics + why "
+                        "each could go viral — concise, 1-3 sentences. "
+                        "The full list goes to the text channel.")
         try:
             reply, _model = await asyncio.to_thread(
                 generate_text, question, agent.system + _VOICE_SHORT,
@@ -2461,7 +2704,17 @@ class VoiceChat:
         # agent name, then parse the time from what is left.
         cleaned = re.sub(r"\bschedule\b", "", transcript,
                          flags=re.IGNORECASE)
-        agent = detect_agent(transcript) or AGENTS[0]  # research default
+        # STRICT NAME-CALL (Update 8): no agent named -> NO agent speaks.
+        # The schedule is still created (scheduling is agent-agnostic and
+        # handled before the name-call rule), with Research as the
+        # default WORKER — but the confirmation is spoken by AIGENT
+        # (Voice Agent's voice, the bot itself), never by Research as
+        # if it had been called. The line names the worker explicitly,
+        # so the user always knows who will do the work.
+        from personas import BY_KEY
+        named_agent = detect_agent(transcript)
+        agent = named_agent if named_agent is not None else AGENTS[0]
+        speak_agent = agent if named_agent is not None else BY_KEY["voice"]
         cleaned = clean_question(cleaned, agent) if agent else cleaned
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,-")
         run_at, task = parse_time_spec(cleaned)
@@ -2470,7 +2723,7 @@ class VoiceChat:
                 guild,
                 "Kokhon schedule korbo? Time-ta bolo — jemon "
                 "'tomorrow 10am' ba 'in 30m'.",
-                agent.voice, agent_key=agent.key)
+                speak_agent.voice, agent_key=speak_agent.key)
             return True
         try:
             from bot import _target_channel, send_as_agent
@@ -2484,14 +2737,77 @@ class VoiceChat:
         confirm = (f"Schedule kore dilam — {format_run_at(entry)} "
                    f"{agent.name} kaj-ta prepare kore text channel-e post "
                    f"korbe, ar tomake DM korbe.")
-        await self._speak(guild, confirm, agent.voice, agent_key=agent.key)
+        await self._speak(guild, confirm, speak_agent.voice,
+                          agent_key=speak_agent.key)
         try:
             if channel is not None:
-                await send_as_agent(channel, agent,
-                                    f"✅ {confirm} (id: `{entry['id']}`)")
+                if named_agent is not None:
+                    await send_as_agent(channel, agent,
+                                        f"✅ {confirm} (id: `{entry['id']}`)")
+                else:
+                    # No agent named: the bot itself confirms (plain
+                    # message, not Research's webhook identity).
+                    await channel.send(
+                        f"✅ {confirm} (id: `{entry['id']}`)")
         except Exception as exc:
             print(f"[voice] schedule confirm post failed: {exc}")
         return True
+
+    async def _speak_or_post(self, guild, agent, line):
+        """Speak `line` in the agent's voice; if speaking fails, post it
+        as text instead. Returns True when the user got it either way.
+        Used for handoff / progress lines — the user must never face a
+        silent gap because TTS had a bad minute.
+        """
+        try:
+            if await self._speak(guild, line, agent.voice,
+                                 agent_key=agent.key):
+                return True
+        except Exception as exc:
+            print(f"[voice] speak-or-post speak failed: {exc}")
+        try:
+            from bot import _target_channel, send_as_agent
+            channel = await _target_channel(guild)
+            if channel is not None:
+                await send_as_agent(channel, agent, line)
+                return True
+        except Exception as exc:
+            print(f"[voice] speak-or-post text failed: {exc}")
+        return False
+
+    async def _editor_handoff(self, guild, channel, script_text, result):
+        """Editor's edit plan, started the instant Script finishes.
+
+        Runs in the background while Voice/Visual continue. Posts the
+        plan to the text channel when done and stores it in
+        result["plan"] so the DM step can use it. Retry once, then a
+        LOUD plain failure post — never a silent skip.
+        """
+        from personas import BY_KEY
+        from routing import REEL_CHAIN
+        editor = BY_KEY["editor"]
+        template = dict(REEL_CHAIN)["editor"]
+        prompt = template.format(topic="", prev=script_text)
+        text, err = await asyncio.to_thread(
+            generate_text_retry, prompt, editor.system,
+            agent_key=editor.key)
+        if not text:
+            try:
+                from bot import send_as_agent
+                await send_as_agent(
+                    channel, editor,
+                    f"⚠️ Editor Agent edit plan banate parlo na: "
+                    f"{err or 'kono uttor pelam na'}. Script-ta ready "
+                    f"ache — `Editor Agent, edit plan dao` bole abar dako.")
+            except Exception:
+                pass
+            return
+        result["plan"] = text
+        try:
+            from bot import send_as_agent
+            await send_as_agent(channel, editor, text)
+        except Exception as exc:
+            print(f"[voice] editor handoff post failed: {exc}")
 
     async def _deliver_full_work(self, guild, agent, transcript, kind):
         """Generate the agent's REAL work product and post it to text.
@@ -2500,6 +2816,13 @@ class VoiceChat:
         own key) and post all 6 steps. kind="full": this agent's work
         product (see WORK_BRIEF) in full, copy-paste ready. Spoken reply
         already gave the short summary; this is the complete output.
+
+        PER-AGENT OWNERSHIP: each step does ONLY its own named work,
+        with ONE retry on transient failure, then a LOUD plain failure
+        message — never a silent skip, never a fake success. A failed
+        SCRIPT step aborts the chain (nothing downstream can run without
+        a script); other failed steps are reported loudly and the chain
+        continues with the rest.
         """
         try:
             from bot import _target_channel, send_as_agent
@@ -2515,31 +2838,78 @@ class VoiceChat:
                 return
             if kind == "reel":
                 topic = clean_question(transcript, agent) or transcript
-                prev = ""
+                script_text = ""
+                editor_result = {"plan": None}
+                editor_task = None
                 for key, template in REEL_CHAIN:
                     step_agent = BY_KEY[key]
+                    if key == "editor" and editor_task is not None:
+                        # Editor already ran via the Script handoff —
+                        # never run the same step twice.
+                        continue
+                    # Every step after Research works from the SCRIPT
+                    # itself (Voice/Visual/Editor/DM all need the
+                    # script, not a telephone-game chain of outputs).
+                    prev = script_text if key != "research" else ""
+                    if key == "dm" and editor_result["plan"]:
+                        prev = (script_text + "\n\nEdit plan:\n"
+                                + editor_result["plan"])
                     prompt = template.format(topic=topic, prev=prev)
+                    text, err = await asyncio.to_thread(
+                        generate_text_retry, prompt, step_agent.system,
+                        agent_key=step_agent.key)
+                    if not text:
+                        fail = (f"⚠️ {step_agent.name} step fail korlo: "
+                                f"{err or 'kono uttor pelam na'}. Ektu "
+                                f"pore abar bolo, ba niche-ta abar dao.")
+                        try:
+                            await send_as_agent(channel, step_agent, fail)
+                        except Exception:
+                            pass
+                        if key == "script":
+                            # Without a script nothing downstream can run.
+                            await self._speak_or_post(
+                                guild, agent,
+                                "Script banate parlam na — reel-ta ekhon "
+                                "complete korte parbo na. Ektu pore abar "
+                                "bolo.")
+                            return
+                        continue
+                    if key == "script":
+                        script_text = text
+                        await send_as_agent(channel, step_agent, text)
+                        # SCRIPT → EDITOR INSTANT HANDOFF: the moment
+                        # the script is ready it goes to Editor — no
+                        # waiting for the user to ask again. Editor
+                        # starts its edit plan right away, in the
+                        # background, while Voice/Visual continue.
+                        await self._speak_or_post(
+                            guild, step_agent,
+                            "Script ready, Editor-er kache pathiye dilam.")
+                        editor_task = asyncio.create_task(
+                            self._editor_handoff(guild, channel,
+                                                 script_text, editor_result))
+                        continue
+                    await send_as_agent(channel, step_agent, text)
+                if editor_task is not None:
                     try:
-                        prev, _m = await asyncio.to_thread(
-                            generate_text, prompt, step_agent.system,
-                            agent_key=step_agent.key)
-                    except Exception as exc:
-                        print(f"[voice] reel step {key} failed: {exc}")
-                        prev = ""
-                    if prev:
-                        await send_as_agent(channel, step_agent, prev)
-                try:
-                    await self._speak(
-                        guild, "Reel ready! 6-ta step text channel-e "
-                        "pathiye dilam — check koro.",
-                        agent.voice, agent_key=agent.key)
-                except Exception:
-                    pass
+                        await asyncio.wait_for(editor_task, timeout=120)
+                    except Exception:
+                        pass  # the handoff posts its own failure note
+                await self._speak_or_post(
+                    guild, agent,
+                    "Reel ready! Step-gulo text channel-e pathiye "
+                    "dilam — check koro.")
                 return
             question = clean_question(transcript, agent) or transcript
             brief = WORK_BRIEF.get(agent.key, "")
-            full, _m = await asyncio.to_thread(
-                generate_text,
+            if agent.key == "research":
+                trend_ctx = await asyncio.to_thread(
+                    research_trending_context)
+                if trend_ctx:
+                    question = trend_ctx + "\n\n" + question
+            full, err = await asyncio.to_thread(
+                generate_text_retry,
                 question + "\n\n" + brief + "\n\nGive the FULL work "
                 "product now — complete, structured, copy-paste ready. "
                 "Do not shorten it.",
@@ -2547,6 +2917,17 @@ class VoiceChat:
             if full:
                 await send_as_agent(channel, agent, full)
                 print(f"[voice] full work posted for {agent.name}")
+            else:
+                # Retry already spent inside generate_text_retry — say
+                # so plainly instead of a silent gap.
+                try:
+                    await send_as_agent(
+                        channel, agent,
+                        f"⚠️ {agent.name} puro kaj-ta banate parlo na: "
+                        f"{err or 'kono uttor pelam na'}. Ektu pore "
+                        f"abar bolo.")
+                except Exception:
+                    pass
         except Exception as exc:
             print(f"[voice] full-work failed (voice kept going): {exc}")
             try:

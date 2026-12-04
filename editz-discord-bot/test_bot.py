@@ -604,16 +604,23 @@ def _fake_tts(text, voice="Aoede", agent_key=None, timeout=None):
 
 _orig_speech = VC.generate_speech
 VC.generate_speech = _fake_tts
-_asyncio.run(_mgr._warm_ack_clips())
+# NEW CONTRACT (TTS reconciler fix): the Aigent manager warms NOTHING
+# at boot — each agent-bound manager warms ONLY its own clip, in its
+# own voice, with its own key. Six managers, six clips, six TTS calls.
+_mgrs = {}
+for _a in AGENTS:
+    _m = VC.VoiceChat(None, agent_key=_a.key)
+    _asyncio.run(_m._warm_ack_clips(stagger_unit=0, retry_delay=0))
+    _mgrs[_a.key] = _m
 check("ack clips cached for all 6 agents (own voice each)",
-      set(_mgr._ack_clips) == {"research", "script", "voice", "visual",
-                               "editor", "dm"})
+      all(set(_m._ack_clips) == {_k} for _k, _m in _mgrs.items()))
 check("ack warm-up used each agent's own key + voice + ack text",
       all(v == BY_KEY[k].voice and t == BY_KEY[k].ack
           for (t, v, k) in _calls_tts)
       and len(_calls_tts) == 6)
 _calls_tts.clear()
-_asyncio.run(_mgr._warm_ack_clips())
+for _m in _mgrs.values():
+    _asyncio.run(_m._warm_ack_clips(stagger_unit=0, retry_delay=0))
 check("ack warm-up does NOT re-burn TTS calls (cached)",
       _calls_tts == [])
 VC.generate_speech = _orig_speech
@@ -1813,17 +1820,19 @@ check("ack warm-up passes the short TTS timeout cap",
       _warm_timeouts and all(t == 25 for t in _warm_timeouts)
       and len(_warm_timeouts) == 6)
 
-# Warm-up stagger + retry: first pass 429s everything, retry recovers.
+# Warm-up stagger + retry: first pass 429s, retry recovers.
+# NEW CONTRACT: an agent-bound manager warms ONLY its own clip, so
+# the retry is 1 failed try + 1 recovering try for that one agent.
 _orig_gap = VC.VoiceChat.ACK_CLIP_GAP_SECONDS
 VC.VoiceChat.ACK_CLIP_GAP_SECONDS = 0
-_warm2_mgr = VC.VoiceChat(_fbot)
+_warm2_mgr = VC.VoiceChat(_fbot, agent_key="research")
 _warm2_tries = {"n": 0}
 
 
 def _flaky_tts(self, text, voice, agent_key=None, timeout=60):
     _warm2_tries["n"] += 1
-    if _warm2_tries["n"] <= 6:
-        return None  # first pass: all 429
+    if _warm2_tries["n"] <= 1:
+        return None  # first pass: 429
     return b"clip-" + agent_key.encode()
 
 
@@ -1833,9 +1842,8 @@ _asyncio.run(_warm2_mgr._warm_ack_clips(stagger_unit=0, retry_delay=0))
 VC.VoiceChat._tts_sync = _orig_warm_tts
 VC.VoiceChat.ACK_CLIP_GAP_SECONDS = _orig_gap
 check("ack warm-up retry recovers clips lost to a first-pass 429",
-      set(_warm2_mgr._ack_clips) == {"research", "script", "voice",
-                                     "visual", "editor", "dm"}
-      and _warm2_tries["n"] == 12)
+      set(_warm2_mgr._ack_clips) == {"research"}
+      and _warm2_tries["n"] == 2)
 
 
 class _FakeReader3:
@@ -2889,6 +2897,98 @@ check("get_manager registers the aigent manager",
       _mgr_gm is not None and VC.get_agent_manager("aigent") is _mgr_gm
       and VC.all_managers().get("aigent") is _mgr_gm)
 
+# ---------------------------------------------------------------- strict name-call (Update 8)
+print("== strict name-call ==")
+# Unnamed schedule (voice): the schedule is still created (scheduling
+# is agent-agnostic), Research is the default WORKER — but the
+# confirmation is spoken by AIGENT, never by Research as if called.
+_orig_sched_file3 = SCH.SCHEDULE_FILE
+_tmp_sched3 = os.path.join(_tempfile.mkdtemp(), "schedules.json")
+SCH.SCHEDULE_FILE = _tmp_sched3
+_g_sched = _FakeGuild(_FakeChannel(), _FakeMember(999))
+_g_sched.id = 9401
+_sched_mgr = VC.VoiceChat(_FakeBot(_g_sched))
+_speak_calls = []
+
+
+async def _fake_sched_speak(guild, text, voice, agent_key=None):
+    _speak_calls.append((text, voice, agent_key))
+    return True
+
+
+_sched_mgr._speak = _fake_sched_speak
+_orig_target = B._target_channel
+
+
+async def _fake_target_sched(guild):
+    return _g_sched._ch
+
+
+B._target_channel = _fake_target_sched
+_ok_un = _asyncio.run(_sched_mgr._handle_schedule_voice(
+    _g_sched, _FakeMember(999), "schedule tomorrow 10am 5 idea dao"))
+check("unnamed schedule: created + Aigent speaks (not Research)",
+      _ok_un is True
+      and len(_speak_calls) == 1
+      and _speak_calls[0][1] == BY_KEY["voice"].voice
+      and _speak_calls[0][2] == "voice"
+      and "Research Agent" in _speak_calls[0][0]
+      and len(SCH.list_pending(9401)) == 1
+      and SCH.list_pending(9401)[0]["agent_key"] == "research")
+check("unnamed schedule: confirm is a plain bot message, not Research",
+      len(_g_sched._ch.sent) == 1
+      and "Schedule kore dilam" in _g_sched._ch.sent[0])
+# Named schedule (voice): THAT agent speaks + posts as itself.
+_speak_calls.clear()
+_g_sched._ch.sent.clear()
+_sent_as_agent = []
+
+
+async def _fake_send_as_agent(channel, agent, content):
+    _sent_as_agent.append((agent.key, content))
+
+
+_orig_send_as_agent = B.send_as_agent
+B.send_as_agent = _fake_send_as_agent
+_ok_named = _asyncio.run(_sched_mgr._handle_schedule_voice(
+    _g_sched, _FakeMember(999),
+    "schedule tomorrow 10am Script Agent, script likho"))
+check("named schedule: THAT agent speaks + posts as itself",
+      _ok_named is True
+      and len(_speak_calls) == 1
+      and _speak_calls[0][1] == BY_KEY["script"].voice
+      and _speak_calls[0][2] == "script"
+      and len(_sent_as_agent) == 1
+      and _sent_as_agent[0][0] == "script"
+      and SCH.list_pending(9401)[1]["agent_key"] == "script")
+B.send_as_agent = _orig_send_as_agent
+B._target_channel = _orig_target
+SCH.SCHEDULE_FILE = _orig_sched_file3
+# Unmatched name in voice: NO agent answers, no Aigent line either
+# (only "Aigent"/"Agent" itself gets the clarification greeting).
+_g9403 = _FakeGuild(_FakeChannel(), _FakeMember(999))
+_g9403.id = 9403
+_mgr_un = VC.VoiceChat(_FakeBot(_g9403))
+_un_calls = []
+
+
+async def _fake_un_respond(guild, member, transcript, agent):
+    _un_calls.append(("respond", agent.key))
+
+
+async def _fake_un_answer(guild, member):
+    _un_calls.append(("answer", None))
+
+
+_mgr_un._respond_to_turn = _fake_un_respond
+_mgr_un._answer_as_bot = _fake_un_answer
+VC.understand_voice = lambda wav, lines: ("Zebra Agent, hello", None)
+_asyncio.run(_mgr_un._process_turn(9403, 999, b"fake-wav"))
+check("unmatched name: NO agent answers, no Aigent line either",
+      _un_calls == [])
+VC.understand_voice = _orig_understand3
+VC._TURN_CLAIMS.pop(9403, None)
+
 # ---------------------------------------------------------------- multi-client agent bots
 print("== multi-client agent bots ==")
 import types as _types
@@ -3274,6 +3374,389 @@ check(".env.example lists all six DISCORD_TOKEN_<AGENT> vars (empty)",
 for _k, _env in AB.AGENT_TOKEN_ENV.items():
     os.environ.pop(_env, None)
 VH._LOCAL_MANAGERS.clear()
+
+# ---------------------------------------------------------------- spec updates: greeting / ack / trending / handoff / makevideo
+print("== spec updates (greeting / ack / trending / handoff / makevideo) ==")
+import social as _SOC2
+
+# IST greeting: epoch 1767225600 == 2026-01-01 00:00 UTC.
+check("ist_time_greeting morning (11:30 IST)",
+      VC.ist_time_greeting(1767225600 + 6 * 3600) == "Good morning sir")
+check("ist_time_greeting afternoon (12:30 IST)",
+      VC.ist_time_greeting(1767225600 + 7 * 3600) == "Good afternoon sir")
+check("ist_time_greeting evening (17:30 IST)",
+      VC.ist_time_greeting(1767225600 + 12 * 3600) == "Good evening sir")
+check("ist_time_greeting boundary noon -> afternoon",
+      VC.ist_time_greeting(1767225600 + 6 * 3600 + 30 * 60)
+      == "Good afternoon sir")
+check("ist_time_greeting boundary 17:00 -> evening",
+      VC.ist_time_greeting(1767225600 + 11 * 3600 + 30 * 60)
+      == "Good evening sir")
+
+check("ack clips are progress lines, not bare prompts",
+      all(("korchi" in a.ack or "likhchi" in a.ack
+           or "banacchi" in a.ack) for a in AGENTS)
+      and all(len(a.ack) <= 20 for a in AGENTS))
+
+_orig_vc_gen = VC.generate_text
+_flaky_calls = {"n": 0}
+
+
+def _flaky_gen(prompt, system, agent_key=None):
+    _flaky_calls["n"] += 1
+    if _flaky_calls["n"] == 1:
+        raise RuntimeError("boom")
+    return "ok text", "model"
+
+
+VC.generate_text = _flaky_gen
+check("generate_text_retry retries once and succeeds",
+      VC.generate_text_retry("p", "s", agent_key="research")
+      == ("ok text", "") and _flaky_calls["n"] == 2)
+
+
+def _always_fail_gen(prompt, system, agent_key=None):
+    raise RuntimeError("nope")
+
+
+VC.generate_text = _always_fail_gen
+check("generate_text_retry fails loud after 2 attempts",
+      VC.generate_text_retry("p", "s") == ("", "nope"))
+VC.generate_text = lambda p, s, agent_key=None: ("", "m")
+check("generate_text_retry empty reply -> error",
+      VC.generate_text_retry("p", "s")[1] == "empty reply")
+VC.generate_text = _orig_vc_gen
+
+_had_fetch = hasattr(_SOC2, "fetch_youtube_trending_in")
+_orig_fetch = getattr(_SOC2, "fetch_youtube_trending_in", None)
+_SOC2.fetch_youtube_trending_in = lambda max_results=10: [
+    {"title": "T1", "channel": "C1", "views": "1,000",
+     "published_at": "2026-12-04"},
+    {"title": "T2", "channel": "C2", "views": "2,000",
+     "published_at": "2026-12-04"}]
+_ctx = VC.research_trending_context()
+check("research_trending_context includes real titles",
+      "T1" in _ctx and "T2" in _ctx and "do not invent" in _ctx.lower())
+
+
+def _boom_fetch(max_results=10):
+    raise RuntimeError("api down")
+
+
+_SOC2.fetch_youtube_trending_in = _boom_fetch
+check("research_trending_context fails soft (empty, never raises)",
+      VC.research_trending_context() == "")
+if _had_fetch:
+    _SOC2.fetch_youtube_trending_in = _orig_fetch
+else:
+    del _SOC2.fetch_youtube_trending_in
+
+check("parse_makevideo_args default 60s, no veo",
+      B._parse_makevideo_args("fitness tips") == ("fitness tips", 60, None))
+check("parse_makevideo_args veo lite + seconds",
+      B._parse_makevideo_args("fitness tips --veo 45")
+      == ("fitness tips", 45, "lite"))
+check("parse_makevideo_args veo-fast",
+      B._parse_makevideo_args("--veo-fast dance reel")
+      == ("dance reel", 60, "fast"))
+check("parse_makevideo_args 'top 10' is topic, not seconds",
+      B._parse_makevideo_args("top 10 tips") == ("top 10 tips", 60, None))
+check("parse_makevideo_args seconds clamped to 90",
+      B._parse_makevideo_args("x 99") == ("x", 90, None))
+_mv = B._parse_makevideo_output(
+    "Title: My Reel\nVoiceover: Hello world, this is a test.\nScenes:\n"
+    "Scene 1: a lion dancing\nScene 2: sunset beach\nCaptions:\n"
+    "Dance!\nSunset!\n")
+check("parse_makevideo_output sections",
+      _mv["title"] == "My Reel"
+      and "Hello world" in _mv["voiceover"]
+      and len(_mv["scenes"]) == 2
+      and "lion dancing" in _mv["scenes"][0]
+      and _mv["captions"] == ["Dance!", "Sunset!"])
+check("parse_makevideo_output empty -> empties",
+      B._parse_makevideo_output("")
+      == {"title": "", "voiceover": "", "scenes": [], "captions": []})
+_had_last = hasattr(_SOC2, "last_youtube_upload")
+_orig_last = getattr(_SOC2, "last_youtube_upload", None)
+_SOC2.last_youtube_upload = lambda: "LASTID123"
+check("resolve_video_id last-upload uses last upload",
+      B._resolve_video_id("last-upload") == "LASTID123"
+      and B._resolve_video_id("abc123") == "abc123")
+if _had_last:
+    _SOC2.last_youtube_upload = _orig_last
+else:
+    del _SOC2.last_youtube_upload
+
+_mvctx = _FakeCtx(999, 999)
+_asyncio.run(B.bot.get_command("makevideo").callback(_mvctx, args=""))
+check("!makevideo with no topic shows the help (incl. honest limits)",
+      len(_mvctx.sent) == 1 and "Kling" in _mvctx.sent[0]
+      and "Veo" in _mvctx.sent[0] and "3–4" in _mvctx.sent[0])
+_ytctx = _FakeCtx(123, 999)
+_asyncio.run(B.bot.get_command("ytedit").callback(
+    _ytctx, args="abc title=Hi"))
+check("!ytedit owner-only",
+      _ytctx.sent == ["only the server owner can edit YouTube videos"])
+_igctx = _FakeCtx(999, 999)
+_asyncio.run(B.bot.get_command("igedit").callback(_igctx))
+check("!igedit guides to the app, never claims API edit",
+      "API diye hoy na" in _igctx.sent[0]
+      and "Edit Profile" in _igctx.sent[0])
+# !invite: owner-only, new-server-only, permanent link to #general.
+_inv_ch = _types.SimpleNamespace(name="general",
+                                 id=1578323384880594996)
+_inv_ch_invites = []
+
+
+async def _fake_create_invite(max_age=0, max_uses=0, unique=True,
+                              reason=""):
+    _inv_ch_invites.append((max_age, max_uses, unique))
+    return _types.SimpleNamespace(url="https://discord.gg/TESTINVITE")
+
+
+_inv_ch.create_invite = _fake_create_invite
+_inv_guild = _types.SimpleNamespace(id=1578323384113045545, owner_id=999,
+                                    text_channels=[_inv_ch])
+_inv_ctx = _FakeCtx(999, 999)
+_inv_ctx.guild = _inv_guild
+_inv_ctx.channel = _inv_ch
+_asyncio.run(B.bot.get_command("invite").callback(_inv_ctx))
+check("!invite creates a permanent invite + publishes to /health",
+      _inv_ch_invites == [(0, 0, True)]
+      and len(_inv_ctx.sent) == 1
+      and "https://discord.gg/TESTINVITE" in _inv_ctx.sent[0]
+      and _KA._status.get("server_invite")
+      == "https://discord.gg/TESTINVITE")
+_nonowner_inv = _FakeCtx(123, 999)
+_nonowner_inv.guild = _inv_guild
+_nonowner_inv.channel = _inv_ch
+_asyncio.run(B.bot.get_command("invite").callback(_nonowner_inv))
+check("!invite owner-only",
+      _nonowner_inv.sent
+      == ["only the server owner can create the invite link"])
+_wrong_guild = _types.SimpleNamespace(id=111, owner_id=999,
+                                     text_channels=[_inv_ch])
+_wrong_ctx = _FakeCtx(999, 999)
+_wrong_ctx.guild = _wrong_guild
+_wrong_ctx.channel = _inv_ch
+_asyncio.run(B.bot.get_command("invite").callback(_wrong_ctx))
+check("!invite refuses other servers",
+      len(_wrong_ctx.sent) == 1 and "Editz Agents" in _wrong_ctx.sent[0])
+
+# !viral prepends REAL trending titles to the research brief.
+_SOC2.fetch_youtube_trending_in = lambda max_results=10: [
+    {"title": "T1", "channel": "C1", "views": "100",
+     "published_at": "x"}]
+_had_fmt = hasattr(_SOC2, "format_trending")
+_orig_fmt = getattr(_SOC2, "format_trending", None)
+_SOC2.format_trending = lambda items, top=3: "🔥 T1 — C1 (100 views)"
+_captured = {}
+
+
+async def _fake_ask(channel, agent, question):
+    _captured["q"] = question
+
+
+_orig_ask = B.ask_agent
+B.ask_agent = _fake_ask
+_vctx2 = _FakeCtx(999, 999)
+_vctx2.channel = _FakeChannel(1)
+_asyncio.run(B.bot.get_command("viral").callback(_vctx2, niche="fitness"))
+check("!viral prepends real trending titles",
+      "T1" in _captured.get("q", "")
+      and "fitness" in _captured.get("q", ""))
+B.ask_agent = _orig_ask
+if _had_fmt:
+    _SOC2.format_trending = _orig_fmt
+else:
+    del _SOC2.format_trending
+if _had_fetch:
+    _SOC2.fetch_youtube_trending_in = _orig_fetch
+else:
+    del _SOC2.fetch_youtube_trending_in
+
+# Ambient: a human joining DURING generation aborts before playing.
+_ch_amb.members = []
+
+
+def _fake_gen_join_mid(prompt, system_prompt="", agent_key=None):
+    _ch_amb.members = [_FakeMember(999)]
+    return (json.dumps({"speaker": "Idea ta shuno!",
+                        "responder": "Darun, cholo kori!"}),
+            "gemini-3.8-flash")
+
+
+VH.generate_text = _fake_gen_join_mid
+VH._LAST_AMBIENT.clear()
+VH._LAST_USER_ACTIVITY.clear()
+_m1.played.clear()
+_m2.played.clear()
+_gen_calls.clear()
+_asyncio.run(VH.ambient_tick(now=800000.0))
+check("ambient aborts when a human joins mid-generation",
+      _m1.played == [] and _m2.played == [])
+_ch_amb.members = []
+VH.generate_text = _orig_vh_gen
+
+
+# ---------------------------------------------------------------- TTS reconciler + per-model reason
+print("== tts reconciler + per-model reason ==")
+
+# The Aigent manager warms NOTHING at boot (fallback clips come from
+# the reconciler at 1/min) — the bulk warm-up was the biggest 429
+# contributor. Agent managers still warm their own single clip.
+_mgr_aigent = VC.VoiceChat(_fbot)
+_calls_warm = {"n": 0}
+
+
+def _count_tts_sync(text, voice, agent_key=None, timeout=None):
+    _calls_warm["n"] += 1
+    return b"fake-audio"
+
+
+_mgr_aigent._tts_sync = _count_tts_sync
+_asyncio.run(_mgr_aigent._warm_ack_clips(stagger_unit=0, retry_delay=0))
+check("Aigent manager skips the bulk ack warm-up at boot",
+      _calls_warm["n"] == 0 and _mgr_aigent._ack_clips == {})
+
+# The reconciler fills one missing clip per pass, round-robin, and
+# stops when nothing is missing.
+_mgr_rec = VC.VoiceChat(_fbot)
+_mgr_rec.agent_key = "research"
+_mgr_rec._tts_sync = _count_tts_sync
+_calls_warm["n"] = 0
+check("reconciler fills the agent's own missing clip",
+      _mgr_rec._reconcile_one_ack_clip() is True
+      and _mgr_rec._ack_clips.get("research") == b"fake-audio")
+check("reconciler stops when nothing is missing",
+      _mgr_rec._reconcile_one_ack_clip() is False
+      and _calls_warm["n"] == 1)
+# Round-robin: a failing first agent must not starve the next one.
+_mgr_rr = VC.VoiceChat(_fbot)  # Aigent scope: all six agents
+_tried = []
+
+
+def _rr_tts_sync(text, voice, agent_key=None, timeout=None):
+    _tried.append(agent_key)
+    if agent_key == "script":
+        return b"fake-audio"
+    return None
+
+
+_mgr_rr._tts_sync = _rr_tts_sync
+_mgr_rr._reconcile_one_ack_clip()
+_mgr_rr._reconcile_one_ack_clip()
+check("reconciler round-robins past a failing agent",
+      _tried == ["research", "script"]
+      and _mgr_rr._ack_clips.get("script") == b"fake-audio"
+      and "research" not in _mgr_rr._ack_clips)
+check("status() publishes ack_clips_cached",
+      _mgr_rr.status().get("ack_clips_cached") == 1)
+
+# generate_speech reason lists EVERY model's result, not just the last.
+_tts_urls2 = []
+
+
+def _fake_tts_all429(url, json=None, timeout=None):
+    _tts_urls2.append(url.split("/models/")[1].split(":")[0])
+    return FakeResp(429, {})
+
+
+_orig_tts_post2 = G.requests.post
+G.requests.post = _fake_tts_all429
+_a2, _r2 = G.generate_speech("hi", "Aoede", agent_key="research",
+                             timeout=25)
+check("generate_speech reason lists all models on 429",
+      _a2 is None and _r2.count("429") == 3
+      and all(m in _r2 for m in G.TTS_MODELS))
+
+
+def _fake_tts_mixed(url, json=None, timeout=None):
+    model = url.split("/models/")[1].split(":")[0]
+    if model in ("gemini-3.1-flash-tts-preview",
+                 "gemini-2.5-flash-preview-tts"):
+        return FakeResp(404, {})
+    return FakeResp(429, {})
+
+
+G.requests.post = _fake_tts_mixed
+_a3, _r3 = G.generate_speech("hi", "Aoede", agent_key="research",
+                             timeout=25)
+check("generate_speech reason distinguishes 404 from 429",
+      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 1)
+
+
+# 429 on the first (documented) model switches IMMEDIATELY to the
+# next documented model — never retries the same model, never fails
+# the turn after one model's 429. Live: 3.8-flash-tts 429'd, but the
+# turn must still succeed on 3.1/2.5 when they are healthy.
+def _fake_tts_429_first(url, json=None, timeout=None):
+    model = url.split("/models/")[1].split(":")[0]
+    if model == "gemini-3.1-flash-tts-preview":
+        return FakeResp(429, {})
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"inlineData": {"data": _b64("ok-audio")}}]}}]})
+
+
+def _b64(s):
+    import base64 as _b64mod
+    return _b64mod.b64encode(s.encode()).decode()
+
+
+G.requests.post = _fake_tts_429_first
+_a4, _m4 = G.generate_speech("hi", "Aoede", agent_key="research",
+                             timeout=25)
+check("429 on first TTS model switches immediately to next model",
+      _a4 == b"ok-audio" and _m4 == "gemini-2.5-flash-preview-tts")
+G.requests.post = _orig_tts_post2
+
+
+# Per-agent-key isolation: a TTS call for one agent uses ONLY that
+# agent's key — a 429 on one key must not poison the others (each
+# manager warms/reconciles with its own key).
+_tts_key_urls = []
+_orig_api_key = G._api_key
+
+
+def _fake_tts_keycheck(url, json=None, timeout=None):
+    _tts_key_urls.append(url)
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"inlineData": {"data": _b64("ok-audio")}}]}}]})
+
+
+os.environ["GEMINI_API_KEY_RESEARCH"] = "key-research-test"
+os.environ["GEMINI_API_KEY_SCRIPT"] = "key-script-test"
+os.environ["GEMINI_API_KEY"] = "key-shared-test"
+G.requests.post = _fake_tts_keycheck
+G.generate_speech("hi", "Kore", agent_key="research", timeout=25)
+G.generate_speech("hi", "Aoede", agent_key="script", timeout=25)
+G.requests.post = _orig_tts_post2
+check("TTS uses each agent's OWN key (no cross-agent poisoning)",
+      _tts_key_urls[0].endswith("key=key-research-test")
+      and _tts_key_urls[1].endswith("key=key-script-test"))
+check("_api_key falls back to shared key when per-agent key missing",
+      G._api_key("visual") == "key-shared-test")
+os.environ.pop("GEMINI_API_KEY_RESEARCH", None)
+os.environ.pop("GEMINI_API_KEY_SCRIPT", None)
+
+# ---------------------------------------------------------------- snippet suites (social/Veo/image + videomaker)
+print("== snippet suites (subprocess) ==")
+import subprocess as _subprocess
+for _snippet in ("test_social_suite.py", "test_videomaker_suite.py"):
+    _snippet_path = os.path.join(_repo, _snippet)
+    try:
+        _res = _subprocess.run(
+            [sys.executable, _snippet_path],
+            capture_output=True, text=True, timeout=600)
+        check(f"snippet suite passes: {_snippet}",
+              _res.returncode == 0)
+        if _res.returncode != 0:
+            print(_res.stdout[-2000:])
+            print(_res.stderr[-2000:])
+    except Exception as exc:
+        check(f"snippet suite runs: {_snippet}", False)
+        print(f"snippet error: {exc}")
+
 
 # ---------------------------------------------------------------- summary
 print(f"\n{passed} passed, {failed} failed")

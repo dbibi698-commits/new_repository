@@ -176,6 +176,18 @@ _last_call = {}  # user_id -> timestamp (cooldown)
 _pending_uploads = {}
 UPLOAD_CONFIRM_TTL = 600  # seconds
 
+# Instagram engagement state (in-memory, within a deploy only — same
+# as schedules.json and _pending_uploads). Auto-reply is OFF by
+# default; the user enables it explicitly with !igautoreply /
+# !igdmautoreply. Nothing auto-posts without that explicit enable.
+_IG_AUTO = {"comments": False, "dm": False}
+_ig_replied_comments = set()  # comment ids already replied to
+_ig_pending_comments = []     # [{n, comment_id, username, text, draft}]
+_ig_replied_dms = set()       # conversation ids already replied to
+_ig_pending_dms = []          # [{n, conv_id, psid, name, last_message, draft}]
+_IG_POLLER_STARTED = False
+IG_POLLER_INTERVAL = 900      # seconds (15 min)
+
 
 def _extract_tags(package_text):
     """Hashtags from a caption package -> YouTube tags (max 15)."""
@@ -469,6 +481,15 @@ async def on_ready():
             print("[schedule] scheduler loop started")
     except Exception as exc:
         print(f"[schedule] loop start failed: {exc}")
+    # IG engagement poller (auto-replies when enabled). Guarded.
+    try:
+        global _IG_POLLER_STARTED
+        if not _IG_POLLER_STARTED:
+            _IG_POLLER_STARTED = True
+            asyncio.create_task(ig_poller_loop(bot))
+            print("[ig] poller loop started")
+    except Exception as exc:
+        print(f"[ig] poller start failed: {exc}")
 
 
 # ---------------------------------------------------------------- messages: call by name
@@ -640,6 +661,55 @@ async def cmd_crosstest(ctx):
         f"{result.get('dave_ok', 0)} / ❌ {result.get('dave_fail', 0)}")
 
 
+NEW_SERVER_ID = 1578323384113045545  # "Editz Agents" server
+
+
+@bot.command(name="invite")
+async def cmd_invite(ctx):
+    """Permanent invite link for the Editz Agents server (owner only).
+
+    Creates a never-expiring invite (max_age=0, max_uses=0) for the
+    server's #general text channel and publishes the URL to /health
+    ("server_invite") so it can be verified without opening Discord.
+    The bot needs CREATE_INSTANT_INVITE permission in the server —
+    without it the command says so plainly instead of failing
+    silently.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can create the invite link")
+        return
+    guild = ctx.guild
+    if guild is None or guild.id != NEW_SERVER_ID:
+        await ctx.send("⚠️ Ei command-ta 'Editz Agents' server-e chalao — "
+                       "onno server-er invite hobe na.")
+        return
+    channel = None
+    try:
+        for ch in (getattr(guild, "text_channels", None) or []):
+            if getattr(ch, "name", "") == "general":
+                channel = ch
+                break
+    except Exception:
+        channel = None
+    if channel is None:
+        channel = ctx.channel
+    try:
+        invite = await channel.create_invite(max_age=0, max_uses=0,
+                                             unique=True,
+                                             reason="Editz Agents invite")
+        url = str(invite.url)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Invite banate parlam na ({exc}) — bot-er "
+                       "CREATE_INSTANT_INVITE permission lagbe.")
+        return
+    try:
+        from keepalive import set_status as _set_invite_status
+        _set_invite_status(server_invite=url)
+    except Exception:
+        pass
+    await ctx.send(f"🔗 **Editz Agents server invite (permanent):**\n{url}")
+
+
 @bot.command(name="help")
 async def cmd_help(ctx):
     await ctx.send(
@@ -667,6 +737,19 @@ async def cmd_help(ctx):
         "`!greet` — team greeting abar\n"
         "`!crosstest` — Voice Agent Research Agent-ke voice-e dakle se "
         "shune kina test (server owner only)\n"
+        "`!trending` — YouTube Trending (India) ekhon ki cholche\n"
+        "`!ytedit <video-id|last-upload> [title=...] [description=...] "
+        "[tags=...] [privacy=...]` — upload-er pore video edit koro\n"
+        "`!ytthumb <video-id|last-upload>` + image attach — thumbnail "
+        "bodlao\n"
+        "`!igcomments` — IG post-er comment dekho + reply koro\n"
+        "`!igautoreply on/off` — IG comment auto-reply\n"
+        "`!igdm` — IG DM dekho + reply koro\n"
+        "`!igdmautoreply on/off` — IG DM auto-reply\n"
+        "`!igedit` — IG profile pic/bio/caption kibhabe edit korbe "
+        "(app-e korte hoy)\n"
+        "`!makevideo <topic>` — Editor Agent video banabe: script + "
+        "voiceover + visuals + captions, tarpor upload confirm\n"
         "`!help` — ei help-ta\n\n"
         "Upload-e sudhu confirm-er porei hoy — video attach kore "
         "`!upload youtube <title>` likho, package dekhe "
@@ -753,8 +836,17 @@ async def cmd_viral(ctx, *, niche: str = ""):
     if not niche:
         await ctx.send("Niche dao — jemon: `!viral fitness`")
         return
+    # REAL trending titles first — never invent live trend data.
+    trend_ctx = ""
+    try:
+        _items = await asyncio.to_thread(
+            social.fetch_youtube_trending_in, 10)
+        if _items:
+            trend_ctx = social.format_trending(_items) + "\n\n"
+    except Exception as exc:
+        print(f"[viral] trending fetch failed: {exc}")
     await ask_agent(ctx.channel, BY_KEY["research"],
-                    VIRAL_BRIEF.format(topic=niche))
+                    trend_ctx + VIRAL_BRIEF.format(topic=niche))
 
 
 @bot.command(name="caption")
@@ -962,6 +1054,792 @@ async def cmd_upload(ctx, *, args: str = ""):
         f"Confirm korte likho: `!upload confirm {entry_id}`\n"
         f"Cancel korte: `!upload cancel {entry_id}` (10 min-er modhye)")
 
+
+# ---------------------------------------------------------------- trending / YouTube edit / Instagram engagement / video maker
+
+def _is_owner(ctx):
+    """Server owner only (same gate as !crosstest)."""
+    return ctx.guild is not None and ctx.author.id == ctx.guild.owner_id
+
+
+def _resolve_video_id(video_id):
+    """'last' / 'last-upload' -> the last uploaded YouTube video id."""
+    if (video_id or "").strip().lower() in ("last", "last-upload", ""):
+        return social.last_youtube_upload()
+    return (video_id or "").strip()
+
+
+async def _draft_ig_reply(context_text):
+    """Gemini-drafted reply in the creator's style (DM Agent's key).
+
+    Returns "" on failure — the caller then asks for custom text.
+    """
+    system = ("You are the creator (Murshid) replying to a fan on "
+              "Instagram. Reply in warm Hinglish/Bangla, 1-2 short "
+              "sentences, natural and human, no hashtags, no robotic "
+              "phrasing, no fake promises.")
+    try:
+        text, _m = await asyncio.to_thread(
+            generate_text, context_text, system, agent_key="dm")
+        return (text or "").strip()[:500]
+    except Exception as exc:
+        print(f"[ig] draft failed: {exc}")
+        return ""
+
+
+@bot.command(name="trending")
+async def cmd_trending(ctx):
+    """Real YouTube Trending (India), top 10 — Research Agent's source."""
+    await ctx.send("🔥 YouTube Trending (India) dekhchi… ⏳")
+    try:
+        items = await asyncio.to_thread(social.fetch_youtube_trending_in,
+                                        10)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Trending ante parlam na: {exc}")
+        return
+    if not items:
+        await ctx.send("⚠️ Trending list khali elo — YouTube API kichu "
+                       "dilo na.")
+        return
+    await ctx.send(social.format_trending(items))
+
+
+@bot.command(name="ytedit")
+async def cmd_ytedit(ctx, *, args: str = ""):
+    """Edit an uploaded YouTube video (owner only).
+
+    `!ytedit <video-id|last-upload> [title=...] [description=...]
+    [tags=a,b] [privacy=public|unlisted|private]`
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can edit YouTube videos")
+        return
+    parsed = social.parse_ytedit_args(args or "")
+    if parsed is None or not any([parsed.get("title"),
+                                  parsed.get("description"),
+                                  parsed.get("tags") is not None,
+                                  parsed.get("privacy")]):
+        await ctx.send(
+            "Usage: `!ytedit <video-id|last-upload> [title=...] "
+            "[description=...] [tags=a,b] [privacy=public|unlisted|"
+            "private]`")
+        return
+    await ctx.send("✏️ YouTube video edit korchi… ⏳")
+    try:
+        result = await asyncio.to_thread(
+            social.edit_youtube_video, parsed["video_id"],
+            parsed.get("title"), parsed.get("description"),
+            parsed.get("tags"), parsed.get("privacy"))
+    except Exception as exc:
+        await ctx.send(f"⚠️ Edit holo na: {exc}")
+        return
+    await ctx.send(f"✅ YouTube edit done — {result.get('title', '')}\n"
+                   f"{result.get('url', '')}")
+
+
+@bot.command(name="ytthumb")
+async def cmd_ytthumb(ctx, *, args: str = ""):
+    """Change a YouTube thumbnail (owner only).
+
+    `!ytthumb <video-id|last-upload>` + image attachment (JPG/PNG).
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can change YouTube "
+                       "thumbnails")
+        return
+    raw_id = (args or "").strip().split(None, 1)[0] if (args or "").strip() \
+        else ""
+    video_id = _resolve_video_id(raw_id)
+    if not video_id:
+        await ctx.send("Usage: image attach kore likho "
+                       "`!ytthumb <video-id|last-upload>`")
+        return
+    atts = list(getattr(ctx.message, "attachments", []) or [])
+    image = next((a for a in atts
+                  if (a.content_type or "").startswith("image/")
+                  or (a.filename or "").lower().endswith(
+                      (".jpg", ".jpeg", ".png"))), None)
+    if image is None:
+        await ctx.send("🖼️ Thumbnail image attach koro (JPG/PNG) — "
+                       "`!ytthumb <video-id>` (image attach kore).")
+        return
+    try:
+        image_bytes = await image.read()
+    except Exception as exc:
+        await ctx.send(f"⚠️ Image download korte parlam na ({exc}).")
+        return
+    await ctx.send("🖼️ Thumbnail bodlacchi… ⏳")
+    try:
+        result = await asyncio.to_thread(
+            social.set_youtube_thumbnail, video_id, image_bytes,
+            image.content_type or "image/jpeg")
+    except Exception as exc:
+        await ctx.send(f"⚠️ Thumbnail bodlano holo na: {exc}")
+        return
+    await ctx.send("✅ Thumbnail bodle geche — "
+                   f"{result.get('thumbnail_url') or result.get('video_id', '')}")
+
+
+@bot.command(name="igcomments")
+async def cmd_igcomments(ctx, *, args: str = ""):
+    """Review + reply to Instagram comments.
+
+    `!igcomments` -> list fresh comments with Gemini drafts.
+    `!igcomments reply <n> [custom text]` -> post the draft (or text).
+    """
+    args = (args or "").strip()
+    if args.lower().startswith("reply "):
+        rest = args[6:].strip()
+        parts = rest.split(None, 1)
+        try:
+            n = int(parts[0])
+        except (ValueError, IndexError):
+            await ctx.send("Usage: `!igcomments reply <number> [custom text]`")
+            return
+        entry = next((e for e in _ig_pending_comments if e["n"] == n),
+                     None)
+        if entry is None:
+            await ctx.send("⚠️ Oi number-er kono pending comment pelam na — "
+                           "`!igcomments` diye list dekho.")
+            return
+        message = parts[1].strip() if len(parts) > 1 \
+            else entry.get("draft", "")
+        if not message:
+            await ctx.send("⚠️ Reply text nei — custom text dao: "
+                           "`!igcomments reply <number> <text>`")
+            return
+        try:
+            await asyncio.to_thread(social.reply_ig_comment,
+                                    entry["comment_id"], message)
+        except Exception as exc:
+            await ctx.send(f"⚠️ Reply pathate parlam na: {exc}")
+            return
+        _ig_replied_comments.add(entry["comment_id"])
+        _ig_pending_comments[:] = [e for e in _ig_pending_comments
+                                   if e["n"] != n]
+        await ctx.send(f"✅ Reply pathiye dilam — @{entry['username']}: "
+                       f"{message[:200]}")
+        return
+    await ctx.send("💬 IG comment dekhchi… ⏳")
+    try:
+        comments = await asyncio.to_thread(social.list_ig_comments, 5, 10)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Comment ante parlam na: {exc}")
+        return
+    fresh = [c for c in comments
+             if c["comment_id"] not in _ig_replied_comments
+             and not c.get("replied")]
+    if not fresh:
+        await ctx.send("✅ Notun kono comment nei — sob reply kora hoye "
+                       "geche (ba comment khali).")
+        return
+    _ig_pending_comments.clear()
+    lines = ["💬 **Instagram comments — reply korte:**"]
+    for i, c in enumerate(fresh[:5], 1):
+        draft = await _draft_ig_reply(
+            f"Instagram comment from @{c['username']}: \"{c['text']}\" — "
+            f"reply in the creator's voice.")
+        _ig_pending_comments.append(
+            {"n": i, "comment_id": c["comment_id"],
+             "username": c["username"], "text": c["text"], "draft": draft})
+        lines.append(f"\n**{i}. @{c['username']}:** {c['text'][:200]}")
+        lines.append(f"   Draft: {draft or '(draft holo na — custom text dao)'}")
+    lines.append("\nReply korte: `!igcomments reply <number>` (draft) ba "
+                 "`!igcomments reply <number> <custom text>`")
+    lines.append("Auto-reply chalu korte: `!igautoreply on`")
+    await ctx.send("\n".join(lines))
+
+
+@bot.command(name="igautoreply")
+async def cmd_igautoreply(ctx, *, args: str = ""):
+    """`!igautoreply on/off` — auto-reply to new IG comments."""
+    val = (args or "").strip().lower()
+    if val == "on":
+        _IG_AUTO["comments"] = True
+        await ctx.send("✅ IG comment auto-reply ON — notun comment-e "
+                       "Gemini-drafted reply nije theke jabe. Bondho "
+                       "korte: `!igautoreply off`")
+    elif val == "off":
+        _IG_AUTO["comments"] = False
+        await ctx.send("✅ IG comment auto-reply OFF — ekhon sudhu "
+                       "`!igcomments` diye review kore reply koro.")
+    else:
+        await ctx.send(f"IG comment auto-reply ekhon "
+                       f"{'ON' if _IG_AUTO['comments'] else 'OFF'} — "
+                       f"chalu/bondho korte: `!igautoreply on/off`")
+
+
+@bot.command(name="igdm")
+async def cmd_igdm(ctx, *, args: str = ""):
+    """Review + reply to Instagram DMs.
+
+    `!igdm` -> list unread conversations with Gemini drafts.
+    `!igdm reply <n> [custom text]` -> send the draft (or text).
+    Replies only work inside the 24-hour window after the user's last
+    message — outside it the API refuses and the bot says so plainly.
+    """
+    args = (args or "").strip()
+    if args.lower().startswith("reply "):
+        rest = args[6:].strip()
+        parts = rest.split(None, 1)
+        try:
+            n = int(parts[0])
+        except (ValueError, IndexError):
+            await ctx.send("Usage: `!igdm reply <number> [custom text]`")
+            return
+        entry = next((e for e in _ig_pending_dms if e["n"] == n), None)
+        if entry is None:
+            await ctx.send("⚠️ Oi number-er kono pending DM pelam na — "
+                           "`!igdm` diye list dekho.")
+            return
+        message = parts[1].strip() if len(parts) > 1 \
+            else entry.get("draft", "")
+        if not message:
+            await ctx.send("⚠️ Reply text nei — custom text dao: "
+                           "`!igdm reply <number> <text>`")
+            return
+        try:
+            await asyncio.to_thread(social.send_ig_dm, entry["psid"],
+                                    message)
+        except Exception as exc:
+            await ctx.send(f"⚠️ DM pathate parlam na: {exc}")
+            return
+        _ig_replied_dms.add(entry["conv_id"])
+        _ig_pending_dms[:] = [e for e in _ig_pending_dms if e["n"] != n]
+        await ctx.send(f"✅ DM pathiye dilam — {entry['name']}: "
+                       f"{message[:200]}")
+        return
+    await ctx.send("📩 IG DM dekhchi… ⏳")
+    try:
+        convs = await asyncio.to_thread(social.list_ig_conversations, 10)
+    except Exception as exc:
+        await ctx.send(f"⚠️ DM ante parlam na: {exc}")
+        return
+    unread = [c for c in convs
+              if c.get("unread_count")
+              and c["conversation_id"] not in _ig_replied_dms]
+    if not unread:
+        await ctx.send("✅ Notun kono unread DM nei.")
+        return
+    _ig_pending_dms.clear()
+    lines = ["📩 **Instagram DMs — reply korte:**"]
+    for i, c in enumerate(unread[:5], 1):
+        draft = await _draft_ig_reply(
+            f"Instagram DM from {c.get('name', '')}: "
+            f"\"{c.get('last_message', '')}\" — reply in the creator's voice.")
+        _ig_pending_dms.append(
+            {"n": i, "conv_id": c["conversation_id"],
+             "psid": c["psid"], "name": c.get("name", "?"),
+             "last_message": c.get("last_message", ""), "draft": draft})
+        lines.append(f"\n**{i}. {c.get('name', '?')}:** "
+                     f"{c.get('last_message', '')[:200]}")
+        lines.append(f"   Draft: {draft or '(draft holo na — custom text dao)'}")
+    lines.append("\nReply korte: `!igdm reply <number>` (draft) ba "
+                 "`!igdm reply <number> <custom text>`")
+    lines.append("Auto-reply chalu korte: `!igdmautoreply on`")
+    await ctx.send("\n".join(lines))
+
+
+@bot.command(name="igdmautoreply")
+async def cmd_igdmautoreply(ctx, *, args: str = ""):
+    """`!igdmautoreply on/off` — auto-reply to new IG DMs."""
+    val = (args or "").strip().lower()
+    if val == "on":
+        _IG_AUTO["dm"] = True
+        await ctx.send("✅ IG DM auto-reply ON — notun DM-e Gemini-drafted "
+                       "reply nije theke jabe (24h window-er modhye). "
+                       "Bondho korte: `!igdmautoreply off`")
+    elif val == "off":
+        _IG_AUTO["dm"] = False
+        await ctx.send("✅ IG DM auto-reply OFF — ekhon sudhu `!igdm` diye "
+                       "review kore reply koro.")
+    else:
+        await ctx.send(f"IG DM auto-reply ekhon "
+                       f"{'ON' if _IG_AUTO['dm'] else 'OFF'} — "
+                       f"chalu/bondho korte: `!igdmautoreply on/off`")
+
+
+@bot.command(name="igedit")
+async def cmd_igedit(ctx):
+    """Instagram profile/bio/caption editing — NOT possible via API.
+
+    The bot only guides the user to do it in the IG app (plain truth).
+    """
+    await ctx.send(
+        "📸 **Instagram profile / caption edit — API diye hoy na.**\n\n"
+        "• **Profile pic / bio:** Instagram app-e giye Profile → Edit "
+        "Profile theke bodlao — Graph API-te ei endpoint nei, bot korte "
+        "pare na.\n"
+        "• **Post-er caption (publish-er pore):** API diye bodlano jay na "
+        "— Instagram app-e post-ta khulo → ••• → Edit, ba delete kore "
+        "abar upload koro.\n\n"
+        "Bot ja pare: comment/DM reply (`!igcomments`, `!igdm`), video "
+        "upload (`!upload instagram`), ar caption package banano "
+        "(`!caption`).")
+
+
+async def ig_poller_loop(bot):
+    """Every 15 min: auto-reply to new IG comments/DMs when enabled.
+
+    Never raises — a failed tick is logged and the loop continues.
+    """
+    await asyncio.sleep(60)  # let startup settle
+    while True:
+        try:
+            if _IG_AUTO.get("comments"):
+                try:
+                    comments = await asyncio.to_thread(
+                        social.list_ig_comments, 5, 10)
+                except Exception as exc:
+                    print(f"[ig-poller] comments fetch failed: {exc}")
+                    comments = []
+                for c in comments:
+                    if (c["comment_id"] in _ig_replied_comments
+                            or c.get("replied")):
+                        continue
+                    draft = await _draft_ig_reply(
+                        f"Instagram comment from @{c['username']}: "
+                        f"\"{c['text']}\"")
+                    if not draft:
+                        continue
+                    try:
+                        await asyncio.to_thread(
+                            social.reply_ig_comment, c["comment_id"], draft)
+                        _ig_replied_comments.add(c["comment_id"])
+                        print(f"[ig-poller] auto-replied @{c['username']}")
+                    except Exception as exc:
+                        print(f"[ig-poller] auto-reply failed: {exc}")
+            if _IG_AUTO.get("dm"):
+                try:
+                    convs = await asyncio.to_thread(
+                        social.list_ig_conversations, 10)
+                except Exception as exc:
+                    print(f"[ig-poller] dm fetch failed: {exc}")
+                    convs = []
+                for cv in convs:
+                    if not cv.get("unread_count"):
+                        continue
+                    if cv["conversation_id"] in _ig_replied_dms:
+                        continue
+                    draft = await _draft_ig_reply(
+                        f"Instagram DM from {cv.get('name', '')}: "
+                        f"\"{cv.get('last_message', '')}\"")
+                    if not draft:
+                        continue
+                    try:
+                        await asyncio.to_thread(
+                            social.send_ig_dm, cv["psid"], draft)
+                        _ig_replied_dms.add(cv["conversation_id"])
+                        print(f"[ig-poller] auto-replied DM "
+                              f"{cv.get('name', '')}")
+                    except Exception as exc:
+                        print(f"[ig-poller] auto-dm failed: {exc}")
+        except Exception as exc:
+            print(f"[ig-poller] tick failed: {exc}")
+        await asyncio.sleep(IG_POLLER_INTERVAL)
+
+
+# ---------------------------------------------------------------- video maker (!makevideo)
+
+MAKEVIDEO_DEFAULT_SECONDS = 60
+MAKEVIDEO_MIN_SECONDS = 15
+MAKEVIDEO_MAX_SECONDS = 90
+MAKEVIDEO_HELP = (
+    "🎬 **!makevideo <topic> [--veo | --veo-fast] [seconds]**\n\n"
+    "Editor Agent video banabe: Script likhbe → Voice Agent voiceover "
+    "korbe → Visuals (photo/clip attach koro, ba AI image/Veo clip) → "
+    "ffmpeg-e assemble (1080x1920, captions) → upload-er jonno ready.\n\n"
+    "**Honest limits — age pore nao:**\n"
+    "• AI motion-video: bot NIJER API diye motion banate pare na "
+    "(text-to-video API ei account-er region-e nei). Motion ashe "
+    "Flow/Veo clip theke (tumi attach koro) — stills diye assemble kora "
+    "video-ke bot kokhono AI motion-video bolbe na.\n"
+    "• Track A (default) — Google Flow (tomar PRO account): Flow-e "
+    "(flow.google.com, Veo 3.1 Lite) 8s clip = 10 credit. Tomar account-e "
+    "mashe 1,000 credit (reset Dec 17) + din-e 50 credit — 1-min video "
+    "≈ 8 clip = 80 credit. Mane: din-e ~1-ta 1-min video, ar monthly "
+    "pool khoroch kore ek dine 3–4-tao sombhob. Clip Flow-e baniye MP4 "
+    "attach koro — bot stitch + voiceover + captions korbe. Kling free "
+    "DEAD (mashe 10 credit, cheapest clip 18) — Kling-e kichu banano "
+    "jay na. Flow na hole fallback: PixVerse, Dreamina, Hailuo (free "
+    "daily credits). Free clip-e watermark thakte pare.\n"
+    "• Track B (paid, --veo): Veo 3.1 Lite 8s clip ≈ $0.40, 1-min video "
+    "≈ $3.20; Fast ≈ $6.40/min. Billing-enabled Gemini key "
+    "(GEMINI_API_KEY_VEO) lagbe — key na thakle bot plainly bolbe ar "
+    "Track A use korbe.\n"
+    "• Upload sudhu `!upload confirm <id>`-te hobe — video age dekhe "
+    "tarpor confirm koro."
+)
+MAKEVIDEO_SCRIPT_PROMPT = (
+    "Topic: '{topic}'. {seconds} sec-er vertical reel-er jonno script likho.\n"
+    "Output EXACTLY these sections, in this order:\n"
+    "Title: <reel title>\n"
+    "Script: hook (first 2 sec, viewer-er dard), body with timing, CTA (comment keyword).\n"
+    "Voiceover: <the EXACT narration text to speak, {seconds} sec-er moto, 1 sentence per ~3 sec>\n"
+    "Scenes: numbered list, one line per scene: 'Scene 1: <visual description for image/video generation, 9:16 vertical>' — {nscenes} scenes.\n"
+    "Captions: <short on-screen lines, one per scene>\n"
+    "Hashtags: <10 hashtags>\n"
+)
+
+
+def _parse_makevideo_args(args):
+    """-> (topic, seconds, veo_mode) where veo_mode is None|'lite'|'fast'.
+
+    A trailing 15–90 number is the length in seconds ("top 10 tips"
+    keeps its 10 — below 15 is never a length).
+    """
+    text = (args or "").strip()
+    veo_mode = None
+    if "--veo-fast" in text:
+        veo_mode = "fast"
+        text = text.replace("--veo-fast", " ")
+    elif "--veo" in text:
+        veo_mode = "lite"
+        text = text.replace("--veo", " ")
+    seconds = MAKEVIDEO_DEFAULT_SECONDS
+    m = re.search(r"\b(1[5-9]|[2-9][0-9])\s*$", text)
+    if m:
+        try:
+            seconds = max(MAKEVIDEO_MIN_SECONDS,
+                          min(MAKEVIDEO_MAX_SECONDS, int(m.group(1))))
+            text = text[:m.start()].strip()
+        except ValueError:
+            pass
+    return text.strip(), seconds, veo_mode
+
+
+def _parse_makevideo_output(text):
+    """Script output -> {title, voiceover, scenes[], captions[]}.
+
+    Tolerant section parsing: lines under Title:/Voiceover:/Scenes:/
+    Captions: headers. Script:/Hashtags: lines are kept as the
+    voiceover fallback.
+    """
+    out = {"title": "", "voiceover": "", "scenes": [], "captions": []}
+    if not text:
+        return out
+    buckets = {"title": [], "voiceover": [], "scenes": [],
+               "captions": [], "script": []}
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = re.match(r"(?i)^(title|voiceover|scenes?|captions?|script|"
+                     r"hashtags?)\s*:\s*(.*)$", line)
+        if m:
+            name = m.group(1).lower()
+            if name.startswith("scene"):
+                current = "scenes"
+            elif name.startswith("caption"):
+                current = "captions"
+            elif name == "title":
+                current = "title"
+            elif name == "voiceover":
+                current = "voiceover"
+            elif name == "script":
+                current = "script"
+            else:
+                current = None
+            rest = m.group(2).strip()
+            if rest and current:
+                buckets[current].append(rest)
+            continue
+        if current and line:
+            buckets[current].append(line)
+    out["title"] = " ".join(buckets["title"]).strip()[:100]
+    out["voiceover"] = " ".join(buckets["voiceover"]).strip()
+    if not out["voiceover"]:
+        out["voiceover"] = " ".join(buckets["script"]).strip()
+    for line in buckets["scenes"]:
+        desc = re.sub(r"^(scene\s*\d+\s*:\s*|\d+\s*[.)]\s*|[-•]\s*)",
+                      "", line, flags=re.I).strip()
+        if desc:
+            out["scenes"].append(desc)
+    out["captions"] = [c for c in buckets["captions"] if c][:12]
+    return out
+
+
+async def _narrate_progress(guild, line, agent_key="editor"):
+    """Speak a progress line in the agent's voice; text fallback.
+
+    The makevideo flow narrates every step in voice so the user never
+    faces a silent gap while minutes of work run. TTS failing falls
+    back to a text post — never silence.
+    """
+    try:
+        mgr = voice_hub.get_manager_for(agent_key)
+        if mgr is not None:
+            if await mgr.play_text(guild, line, BY_KEY[agent_key].voice,
+                                   agent_key=agent_key):
+                return True
+    except Exception as exc:
+        print(f"[makevideo] narrate failed: {exc}")
+    try:
+        channel = await _target_channel(guild)
+        if channel is not None:
+            await send_as_agent(channel, BY_KEY[agent_key], line)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _run_makevideo(ctx, topic, seconds, veo_mode, attachments):
+    """The !makevideo flow (background task — takes minutes).
+
+    Owned by Editor Agent, using the other agents for their own work
+    only: Script writes, Voice voices, Visual supplies visuals, Editor
+    assembles. Every step retries once, then fails LOUD and plainly.
+    """
+    from gemini import (generate_image, generate_speech,
+                        generate_video_clip, veo_key_present)
+    import videomaker
+    guild = ctx.guild
+    channel = ctx.channel
+    nscenes = max(3, min(8, seconds // 8))
+    # --- Step 1: Script (Script Agent only).
+    await _narrate_progress(guild, "Video banacchi — Script Agent script "
+                                   "likhche…")
+    try:
+        from voice_chat import generate_text_retry
+        script_text, err = await asyncio.to_thread(
+            generate_text_retry,
+            MAKEVIDEO_SCRIPT_PROMPT.format(topic=topic, seconds=seconds,
+                                           nscenes=nscenes),
+            BY_KEY["script"].system, agent_key="script")
+    except Exception as exc:
+        script_text, err = "", str(exc)
+    if not script_text:
+        await ctx.send(f"⚠️ Video banate parlam na — Script Agent script "
+                       f"likhte parlo na: {err or 'kono uttor pelam na'}. "
+                       f"Ektu pore `!makevideo {topic}` abar chalao.")
+        return
+    parsed = _parse_makevideo_output(script_text)
+    title = parsed["title"] or topic[:100]
+    voiceover = parsed["voiceover"] or script_text[:2000]
+    scenes = parsed["scenes"] or [f"{topic} — vertical reel visual"
+                                  for _ in range(nscenes)]
+    scenes = scenes[:nscenes]
+    await ctx.send(f"📝 **Script ready — {title}**\n{script_text[:1500]}"
+                   f"{'…' if len(script_text) > 1500 else ''}")
+    # --- Attached media: images/clips are visuals, audio is music.
+    segments = []
+    music_bytes = None
+    for att in attachments or []:
+        try:
+            if (att.size or 0) > social.MAX_UPLOAD_BYTES:
+                continue
+            data = await att.read()
+        except Exception:
+            continue
+        ctype = (att.content_type or "").lower()
+        fname = (att.filename or "").lower()
+        if ctype.startswith("image/") or fname.endswith(
+                (".jpg", ".jpeg", ".png", ".webp")):
+            segments.append({"kind": "image", "data": data,
+                             "duration": None})
+        elif ctype.startswith("video/") or fname.endswith(
+                (".mp4", ".mov", ".webm")):
+            segments.append({"kind": "clip", "data": data,
+                             "duration": None})
+        elif ctype.startswith("audio/") or fname.endswith(
+                (".mp3", ".wav", ".m4a", ".ogg")):
+            if music_bytes is None:
+                music_bytes = data
+    # --- Step 2: Voiceover (Voice Agent only).
+    await _narrate_progress(guild, "Script ready — Voice Agent voiceover "
+                                   "korche…")
+    audio_bytes = None
+    try:
+        audio_bytes, _reason = await asyncio.to_thread(
+            generate_speech, voiceover, "Sulafat", agent_key="voice",
+            timeout=90)
+    except Exception as exc:
+        audio_bytes = None
+        print(f"[makevideo] voiceover failed: {exc}")
+    if not audio_bytes:
+        # ONE retry after a short pause (quota often recovers).
+        await asyncio.sleep(30)
+        try:
+            audio_bytes, _reason = await asyncio.to_thread(
+                generate_speech, voiceover, "Sulafat", agent_key="voice",
+                timeout=90)
+        except Exception as exc:
+            print(f"[makevideo] voiceover retry failed: {exc}")
+    voiceover_note = ""
+    if not audio_bytes:
+        voiceover_note = ("⚠️ Voiceover holo na (TTS fail) — captions "
+                          "diye video banacchi, voiceover chara.")
+    # --- Step 3: Visuals (Visual Agent only).
+    remaining = max(0, nscenes - len(segments))
+    use_veo = False
+    veo_cost = 0.0
+    if veo_mode and remaining:
+        if veo_key_present():
+            use_veo = True
+            from gemini import VEO_COST_PER_SEC
+            veo_cost = remaining * 8 * VEO_COST_PER_SEC.get(veo_mode, 0.05)
+            await ctx.send(f"🎥 Track B (Veo {veo_mode}): ~{remaining} "
+                           f"clips × 8s ≈ ${veo_cost:.2f} — banacchi…")
+            await _narrate_progress(
+                guild, f"Veo {veo_mode} diye {remaining}-ta clip banacchi…")
+        else:
+            await ctx.send("⚠️ Track B (Veo) er jonno billing-enabled "
+                           "Gemini key (GEMINI_API_KEY_VEO) set kora nei — "
+                           "Track A (stills) use korchi.")
+    if remaining:
+        if use_veo:
+            sem = asyncio.Semaphore(3)
+
+            async def _one_veo(desc):
+                async with sem:
+                    try:
+                        return await asyncio.to_thread(
+                            generate_video_clip, desc, 8, veo_mode,
+                            10, 600)
+                    except Exception as exc:
+                        return None, str(exc)
+
+            results = await asyncio.gather(
+                *[_one_veo(scenes[len(segments) + i])
+                  for i in range(remaining)])
+            made = 0
+            for clip_bytes, reason in results:
+                if clip_bytes:
+                    segments.append({"kind": "clip", "data": clip_bytes,
+                                     "duration": None})
+                    made += 1
+                else:
+                    print(f"[makevideo] Veo clip failed: {reason}")
+            if made < remaining:
+                await ctx.send(f"⚠️ Veo {remaining - made}-ta clip banate "
+                               f"parlo na — oi scene-gulo stills diye "
+                               f"cover korchi.")
+                for desc in scenes[len(segments):nscenes]:
+                    try:
+                        img, _r = await asyncio.to_thread(
+                            generate_image, desc + " — 9:16 vertical, "
+                            "cinematic, high detail", agent_key="visual",
+                            timeout=60)
+                    except Exception:
+                        img = None
+                    if img:
+                        segments.append({"kind": "image", "data": img,
+                                         "duration": None})
+        else:
+            await _narrate_progress(guild, "Voiceover ready — Visual Agent "
+                                           "visuals banacche…")
+            made = 0
+            fail_reason = ""
+            for desc in scenes[len(segments):nscenes]:
+                img = None
+                for _attempt in range(2):  # retry once
+                    try:
+                        img, fail_reason = await asyncio.to_thread(
+                            generate_image, desc + " — 9:16 vertical, "
+                            "cinematic, high detail", agent_key="visual",
+                            timeout=60)
+                    except Exception as exc:
+                        img, fail_reason = None, str(exc)
+                    if img:
+                        break
+                if img:
+                    segments.append({"kind": "image", "data": img,
+                                     "duration": None})
+                    made += 1
+            if made == 0 and not segments:
+                await ctx.send(
+                    f"⚠️ Video banate parlam na — visuals banano holo na "
+                    f"(image API: {fail_reason or 'kono image pelam na'}). "
+                    f"Photo/clip attach kore `!makevideo {topic}` abar "
+                    f"chalao. Script + voiceover ready ache:\n"
+                    f"{script_text[:1000]}")
+                return
+            if made < remaining:
+                await ctx.send(f"⚠️ {remaining - made}-ta scene-er image "
+                               f"holo na — baki visuals diye video "
+                               f"banacchi.")
+    if not segments:
+        await ctx.send("⚠️ Video banate parlam na — kono visual nei "
+                       "(photo/clip attach koro, ba image API check koro).")
+        return
+    # --- Step 4: Assemble (Editor Agent only).
+    await _narrate_progress(guild, "Visuals ready — Editor assemble "
+                                   "korche…")
+    per_segment = seconds / len(segments)
+    for seg in segments:
+        seg["duration"] = per_segment
+    captions = videomaker.build_captions_from_script(
+        voiceover or title, seconds)
+    try:
+        video_bytes, captions_burned = await asyncio.to_thread(
+            videomaker.assemble_video, segments, audio_bytes, captions,
+            music_bytes, seconds)
+    except Exception as exc:
+        await ctx.send(f"⚠️ Video assemble korte parlam na (Editor): "
+                       f"{exc}. Ektu pore abar try koro.")
+        return
+    if not captions_burned:
+        await ctx.send("ℹ️ Captions burn kora holo na (ffmpeg captions "
+                       "support kore na ei build-e) — video-ta captions "
+                       "chara ready.")
+    if voiceover_note:
+        await ctx.send(voiceover_note)
+    # --- Step 5: Show the video + hand to the !upload flow.
+    if len(video_bytes) <= social.MAX_DISCORD_FILE_BYTES:
+        try:
+            await channel.send(
+                file=discord.File(io.BytesIO(video_bytes),
+                                  filename="editz-video.mp4"))
+        except Exception as exc:
+            print(f"[makevideo] video post failed: {exc}")
+    else:
+        await ctx.send("ℹ️ Video-ta 25 MB-er beshi — Discord-e preview "
+                       "pathate parlam na, kintu upload-er jonno ready ache.")
+    tags = _extract_tags(script_text)
+    entry_id = os.urandom(4).hex()
+    _pending_uploads[entry_id] = {
+        "user_id": ctx.author.id,
+        "guild_id": ctx.guild.id if ctx.guild else 0,
+        "channel_id": ctx.channel.id,
+        "platforms": ["youtube", "instagram"],
+        "title": title,
+        "description": (script_text[:4000]),
+        "tags": tags,
+        "video_bytes": video_bytes,
+        "filename": "editz-video.mp4",
+        "content_type": "video/mp4",
+        "created_at": time.time(),
+    }
+    await _narrate_progress(
+        guild, "Video ready! Upload-er jonno confirm koro.")
+    await ctx.send(
+        f"🎬 **Video ready — {title}** ({seconds}s, "
+        f"{len(video_bytes) // 1024} KB)\n"
+        f"Upload korte (YouTube + Instagram): "
+        f"`!upload confirm {entry_id}` (10 min-er modhye)\n"
+        f"Cancel korte: `!upload cancel {entry_id}`")
+
+
+@bot.command(name="makevideo")
+async def cmd_makevideo(ctx, *, args: str = ""):
+    """`!makevideo <topic> [--veo|--veo-fast] [seconds]` (owner only).
+
+    Editor Agent makes a video: Script + Voiceover + Visuals + ffmpeg
+    assemble + captions, then hands it to the !upload flow.
+    """
+    if not _is_owner(ctx):
+        await ctx.send("only the server owner can make videos")
+        return
+    topic, seconds, veo_mode = _parse_makevideo_args(args or "")
+    if not topic:
+        await ctx.send(MAKEVIDEO_HELP)
+        return
+    atts = list(getattr(ctx.message, "attachments", []) or [])
+    await ctx.send(f"🎬 Video banacchi — **{topic}** ({seconds}s)"
+                   + (" — Track B (Veo) 🎥" if veo_mode
+                      else " — Track A (stills/clips + voiceover) 🎞️")
+                   + "…")
+    asyncio.create_task(_run_makevideo(ctx, topic, seconds, veo_mode, atts))
 
 # ---------------------------------------------------------------- main
 

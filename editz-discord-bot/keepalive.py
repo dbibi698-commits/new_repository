@@ -40,6 +40,7 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "turns_finalized": 0, "turns_unintelligible": 0,
            "understand_ok": 0, "understand_failed": 0,
            "tts_ok": 0, "tts_failed": 0, "replies_spoken": 0,
+           "ack_clips_cached": 0,
            "receive_silent_speaking": 0,
            "last_voice_error": "", "last_voice_error_at": "",
            # Receive-path proof (full-reconnect fix): raw UDP at the
@@ -48,7 +49,7 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "udp_packets_seen": 0, "udp_last_seen_at": 0.0,
            "speaking_events_seen": 0,
            "sink_attaches": 0, "sink_reattaches": 0,
-           "full_reconnects": 0, "reader_error": "",
+           "full_reconnects": 0, "join_failures": 0, "reader_error": "",
            "last_frame_at": 0.0,
            # DAVE-aware decrypt (voice_chat DaveAwareDecryptor).
            "dave_decrypt_ok": 0, "dave_decrypt_fail": 0,
@@ -66,7 +67,9 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "dave_missing_decryptors": [], "dave_ssrc_to_id": {},
            # Per-agent bots (voice_hub aggregate_agent_status): one
            # entry per agent key with token/voice/counter truth.
-           "agents": {}}
+           "agents": {},
+           # Latest permanent invite URL (set by !invite, owner only).
+           "server_invite": ""}
 _status_lock = threading.Lock()
 
 # Public files for Instagram uploads: Instagram's API only accepts a

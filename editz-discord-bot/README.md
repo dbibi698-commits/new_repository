@@ -145,8 +145,9 @@ Upload-er jonno token lagbe — token chara `!upload` plainly bolbe
   `YOUTUBE_REFRESH_TOKEN`. (Default quota ~10,000 units/day ≈ 6 uploads/day.)
 - **Instagram:** Instagram Business/Creator account Facebook Page-er
   sathe link thakte hobe. Meta app theke long-lived token nao
-  (`instagram_basic` + `instagram_content_publish`) → Render env vars:
-  `INSTAGRAM_USER_ID`, `INSTAGRAM_ACCESS_TOKEN`. Video-ta public URL-e
+  (`instagram_basic` + `instagram_content_publish` + comment/DM reply-er
+  jonno `instagram_manage_comments` + `instagram_manage_messages`) →
+  Render env vars: `INSTAGRAM_USER_ID`, `INSTAGRAM_ACCESS_TOKEN`. Video-ta public URL-e
   lagbe — bot nijer URL-e serve kore dey (`/uploads/<random>.mp4`,
   1 ghonta TTL), kono third party lage na.
 - **Facebook:** Page-er long-lived Page token nao → Render env vars:
@@ -155,6 +156,38 @@ Upload-er jonno token lagbe — token chara `!upload` plainly bolbe
 Token renew: Instagram/Facebook long-lived token ~60 din pore expire
 hoy — tokhon abar token setup korte hobe. YouTube refresh token
 long-lived (revoke na korle).
+
+---
+
+## Video maker + post-upload edit (`!makevideo`, `!ytedit`, `!igcomments`, `!igdm`)
+
+- **`!makevideo <topic> [--veo | --veo-fast] [seconds]`** (server owner only) —
+  Editor Agent video banay: Script Agent script likhe → Voice Agent voiceover
+  kore → Visual Agent visuals dey → Editor Agent ffmpeg-e assemble kore
+  (1080x1920, captions, transitions) → video-ta channel-e post kore, ar
+  `!upload confirm <id>`-te upload hoy (YouTube + Instagram).
+- **Track A (default, free):** stills/clips + AI voiceover + captions diye REAL
+  video assemble — AI-generated motion NA. Photo/clip attach korle segulo
+  visuals hisebe use hoy. **Google Flow (tomar PRO account) primary
+  source:** flow.google.com (Veo 3.1 Lite) — 8s clip = 10 credit;
+  mashe 1,000 credit (reset Dec 17) + din-e 50 credit; 1-min video ≈
+  8 clip = 80 credit → din-e ~1-ta 1-min video sustained, monthly pool
+  diye ek dine 3–4-tao sombhob. Flow clip MP4 attach korle bot stitch
+  kore dey. Kling free DEAD (mashe 10 credit, cheapest clip 18) — Flow
+  na hole fallback: PixVerse, Dreamina, Hailuo (free daily credits).
+- **Track B (paid, `--veo` / `--veo-fast`):** Veo 3.1 Lite/Fast via Gemini API —
+  8s clip, 60s video-er jonno ~8 clip chain korte hoy. Billing-enabled Gemini
+  key lagbe: Render env var `GEMINI_API_KEY_VEO` (na thakle bot plainly bolbe
+  ar Track A use korbe). Lite 720p $0.05/sec ≈ $3.20/min; Fast $0.10/sec
+  ≈ $6.40/min.
+- **`!ytedit <video-id|last-upload> [title=...] [description=...] [tags=...] [privacy=...]`**
+  — upload-er pore YouTube video edit (owner only). **`!ytthumb <video-id|last-upload>`**
+  + image attach — thumbnail bodlao.
+- **`!igcomments`** — IG post-er comment list + Gemini draft + `!igcomments reply <n> [text]`.
+  **`!igautoreply on/off`** — auto-reply (default OFF). **`!igdm` / `!igdmautoreply on/off`**
+  — IG DM-ei rokom (reply sudhu 24h window-er modhye). **`!igedit`** — profile
+  pic/bio/caption kibhabe app-e edit korbe (API diye hoy na, bot sudhu guide kore).
+- **`!trending`** — YouTube Trending (India) ekhon ki cholche (Research Agent-er real source).
 
 ---
 
@@ -186,12 +219,21 @@ long-lived (revoke na korle).
   kore na, ar video-te audio bake kore na** — music suggest kore
   (YouTube Audio Library free tracks), ar `!mux` sudhu tomar dewa
   video + audio file mix kore.
-- **No auto-post / no auto-DM:** agents sudhu text dey — post ar DM tumi
+- **No auto-post / no auto-DM (default):** agents sudhu text dey — post ar DM tumi
   nije korbe (app-er motoi niyom). Upload-o sudhu tomar confirm-er
-  porei hoy.
+  porei hoy. IG comment/DM auto-reply SUDHU tokhon-i chole jokhon tumi
+  nije `!igautoreply on` / `!igdmautoreply on` likhe chalu koro — default OFF.
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
 - **Per-agent alada account:** ekhon 6 agents-er NIJER Discord bot
   account ache (6-ta token, "Six agent bots" section dekho) — channel-e
   naam/avatar alada, ar voice-e 6-ta alada tile dekhabe. Text reply ekhono
   Aigent-er webhook diye ashe.
+- **Video (`!makevideo`):** Google Flow PRO account-e: 8s Veo 3.1 Lite
+  clip = 10 credit; mashe 1,000 credit + din-e 50 credit; 1-min video
+  ≈ 8 clip = 80 credit → din-e ~1-ta 1-min video sustained, monthly
+  pool diye ek dine 3–4-ta sombhob. Oi volume-er upore paid Veo Track B
+  lagbe (~$3/min Lite). Free clip-e watermark thakte pare.
+  Stills diye assemble kora video-ke bot kokhono AI-generated motion bole
+  na. AI motion-video generation (text-to-video) ei account-er
+  country/region-e available na — tai motion sudhu Flow/Veo clip theke ase.

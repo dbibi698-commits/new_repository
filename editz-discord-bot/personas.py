@@ -87,7 +87,7 @@ AGENTS = [
             "Hey {mention}! Ami Research Agent — trending idea lagle "
             "naam dhore dako, ami ready!"
         ),
-        ack="Haan, bol.",
+        ack="Haan, korchi.",
     ),
     Agent(
         key="script",
@@ -119,7 +119,7 @@ AGENTS = [
         voice_greet=(
             "Hey {mention}! Ami Script Agent — hook wala script chai? Bolo!"
         ),
-        ack="Hmm, bol.",
+        ack="Hmm, likhchi.",
     ),
     Agent(
         key="voice",
@@ -147,7 +147,7 @@ AGENTS = [
         voice_greet=(
             "Hi {mention}! Ami Voice Agent — script-ta voice-ready korte bolo!"
         ),
-        ack="Bol, shunche.",
+        ack="Bol, korchi.",
     ),
     Agent(
         key="visual",
@@ -179,7 +179,7 @@ AGENTS = [
         voice_greet=(
             "Hello {mention}! Ami Visual Agent — Flow prompt chai? Bolo!"
         ),
-        ack="Haan, bol.",
+        ack="Haan, banacchi.",
     ),
     Agent(
         key="editor",
@@ -215,7 +215,7 @@ AGENTS = [
         voice_greet=(
             "Hey {mention}! Ami Editor Agent — edit plan lagle bolo!"
         ),
-        ack="Bol, shunche.",
+        ack="Bol, korchi.",
     ),
     Agent(
         key="dm",
@@ -243,7 +243,7 @@ AGENTS = [
         voice_greet=(
             "Hi {mention}! Ami DM Agent — keyword DM setup chai? Bolo!"
         ),
-        ack="Haan, bol.",
+        ack="Haan, likhchi.",
     ),
 ]
 

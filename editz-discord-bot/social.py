@@ -41,6 +41,8 @@ import time
 import requests
 
 YOUTUBE_API = "https://www.googleapis.com/upload/youtube/v3/videos"
+YOUTUBE_VIDEOS_API = "https://www.googleapis.com/youtube/v3/videos"
+YOUTUBE_THUMBS_API = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
 YOUTUBE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GRAPH_API = "https://graph.facebook.com/v21.0"
 GRAPH_VIDEO_API = "https://graph-video.facebook.com/v21.0"
@@ -69,6 +71,14 @@ UPLOAD_ENV = {
 
 DISPLAY = {"youtube": "YouTube", "instagram": "Instagram",
            "facebook": "Facebook"}
+
+# Last successful upload per platform (video ids only — never tokens).
+LAST_UPLOAD = {}
+
+
+def last_youtube_upload():
+    """Video id of the most recent successful YouTube upload ("" if none)."""
+    return LAST_UPLOAD.get("youtube", "")
 
 
 class UploadError(Exception):
@@ -456,9 +466,12 @@ def run_uploads(platforms, video_bytes, title, description="", tags=None,
     for platform in platforms:
         try:
             if platform == "youtube":
-                results.append(upload_youtube(
+                res = upload_youtube(
                     video_bytes, title, description, tags,
-                    content_type=content_type))
+                    content_type=content_type)
+                if res.get("video_id"):
+                    LAST_UPLOAD["youtube"] = res["video_id"]
+                results.append(res)
             elif platform == "instagram":
                 if ig_url is None:
                     ig_url = prepare_instagram_video_url(
@@ -490,3 +503,421 @@ def format_upload_results(results):
         else:
             lines.append(f"❌ {name}: {r.get('error', 'upload holo na')}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- YouTube trending
+
+def fetch_youtube_trending_in(max_results=10):
+    """Most-popular YouTube videos in India right now.
+
+    Returns a list of {"video_id", "title", "channel", "views",
+    "published_at"} — only what the API returned, never invented.
+    Raises UploadError on any failure.
+    """
+    token = refresh_youtube_token()
+    url = (f"{YOUTUBE_VIDEOS_API}?part=snippet,statistics"
+           f"&chart=mostPopular&regionCode=IN&maxResults={max_results}")
+    try:
+        resp = requests.get(
+            url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"YouTube trending dekhte network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "YouTube trending ante parlam na (HTTP "
+            f"{resp.status_code}) — {resp.text[:200]}")
+    try:
+        items = resp.json().get("items", [])
+        out = []
+        for item in items:
+            snippet = item["snippet"]
+            stats = item.get("statistics", {})
+            out.append({
+                "video_id": item["id"],
+                "title": snippet.get("title", ""),
+                "channel": snippet.get("channelTitle", ""),
+                "views": str(stats.get("viewCount", "0")),
+                "published_at": snippet.get("publishedAt", ""),
+            })
+        return out
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise UploadError(f"YouTube trending-er reply bujhte parlam na ({exc}).")
+
+
+def format_trending(items, top=3):
+    """Human-readable trending list (rank, title, channel, views)."""
+    if not items:
+        return "🔥 YouTube Trending (India) ekhon: kichu pelam na."
+    lines = ["🔥 YouTube Trending (India) ekhon:"]
+    for i, item in enumerate(items[:top], 1):
+        lines.append(f"{i}. {item.get('title', '')} — "
+                     f"{item.get('channel', '')} "
+                     f"({item.get('views', '0')} views)")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- YouTube edit / thumbnail
+
+def edit_youtube_video(video_id_or_last, title=None, description=None,
+                       tags=None, privacy=None):
+    """Edit a YouTube video's title/description/tags/privacy.
+
+    `video_id_or_last` may be a video id, or "last"/"last-upload"/""
+    to mean the most recent successful upload. videos.update REPLACES
+    the whole snippet, so the current snippet is fetched first and
+    only the given fields are overridden. Returns {"platform",
+    "video_id", "url", "title"}. Raises UploadError on any failure.
+    """
+    video_id = (video_id_or_last or "").strip()
+    if video_id.lower() in ("last", "last-upload", ""):
+        video_id = last_youtube_upload()
+    if not video_id:
+        raise UploadError(
+            "Last upload-er video id pelam na — age ekta video upload "
+            "koro, tarpor edit koro (ba video id dao).")
+    if privacy is not None and privacy not in ("public", "unlisted",
+                                               "private"):
+        raise UploadError(
+            "Privacy public, unlisted ba private hote hobe — "
+            f"'{privacy}' cholbe na.")
+    token = refresh_youtube_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    get_url = (f"{YOUTUBE_VIDEOS_API}?part=snippet,status"
+               f"&id={video_id}")
+    try:
+        resp = requests.get(get_url, headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"YouTube video dekhte network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "YouTube video-ta dekhte parlam na (HTTP "
+            f"{resp.status_code}) — {resp.text[:200]}")
+    try:
+        items = resp.json().get("items", [])
+        if not items:
+            raise UploadError(
+                "YouTube-e ei video id-ta pelam na — id-ta check koro.")
+        current = items[0]
+        snippet = current.get("snippet", {})
+        status = current.get("status", {})
+    except UploadError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise UploadError(f"YouTube video-er reply bujhte parlam na ({exc}).")
+    merged_snippet = {
+        "title": title if title is not None else snippet.get("title", ""),
+        "description": (description if description is not None
+                        else snippet.get("description", "")),
+        "tags": tags if tags is not None else snippet.get("tags", []),
+    }
+    if snippet.get("categoryId"):
+        merged_snippet["categoryId"] = snippet["categoryId"]
+    merged_status = {
+        "privacyStatus": (privacy if privacy is not None
+                          else status.get("privacyStatus", "public")),
+    }
+    body = {"id": video_id, "snippet": merged_snippet,
+            "status": merged_status}
+    try:
+        resp = requests.put(
+            f"{YOUTUBE_VIDEOS_API}?part=snippet,status",
+            json=body, headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"YouTube edit-e network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "YouTube edit fail korlo (HTTP "
+            f"{resp.status_code}) — {resp.text[:200]}")
+    return {"platform": "youtube", "video_id": video_id,
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "title": merged_snippet["title"]}
+
+
+def parse_ytedit_args(args):
+    """Parse "<video-id|last-upload> [title=...] [description=...]
+    [tags=a,b,c] [privacy=...]".
+
+    Values may contain spaces; a key=value pair ends where the next
+    title=/description=/tags=/privacy= begins (case-insensitive key).
+    Returns {"video_id", "title", "description", "tags", "privacy"}
+    or None when the video id is missing/empty.
+    """
+    text = (args or "").strip()
+    if not text:
+        return None
+    key_re = re.compile(r"(?i)(?:^|\s)(title|description|tags|privacy)=")
+    matches = list(key_re.finditer(text))
+    if matches:
+        video_id = text[:matches[0].start(1)].strip()
+    else:
+        video_id = text.strip()
+    if not video_id:
+        return None
+    values = {}
+    for i, m in enumerate(matches):
+        key = m.group(1).lower()
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        values[key] = text[start:end].strip()
+    tags = None
+    if "tags" in values:
+        tags = [t.strip() for t in values["tags"].split(",")
+                if t.strip()]
+    return {
+        "video_id": video_id,
+        "title": values.get("title"),
+        "description": values.get("description"),
+        "tags": tags,
+        "privacy": values.get("privacy"),
+    }
+
+
+def set_youtube_thumbnail(video_id, image_bytes,
+                          content_type="image/jpeg"):
+    """Set a YouTube video's thumbnail from raw image bytes.
+
+    Returns {"platform", "video_id", "thumbnail_url"}.
+    Raises UploadError on any failure.
+    """
+    token = refresh_youtube_token()
+    url = f"{YOUTUBE_THUMBS_API}?videoId={video_id}"
+    try:
+        resp = requests.post(
+            url, data=image_bytes,
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type": content_type},
+            timeout=60)
+    except requests.RequestException as exc:
+        raise UploadError(f"YouTube thumbnail-e network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "YouTube thumbnail set korte parlam na (HTTP "
+            f"{resp.status_code}) — {resp.text[:200]}")
+    try:
+        items = resp.json().get("items", [])
+        thumb = items[0] if items else {}
+        thumb_url = (thumb.get("default", {}).get("url", "")
+                     or thumb.get("maxres", {}).get("url", ""))
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError):
+        thumb_url = ""
+    return {"platform": "youtube", "video_id": video_id,
+            "thumbnail_url": thumb_url}
+
+
+# ---------------------------------------------------------------- Instagram comments + DM
+
+IG_PERM_COMMENTS = "instagram_manage_comments"
+IG_PERM_MESSAGES = "instagram_manage_messages"
+
+
+def ig_permission_missing_message(permission):
+    return (f"permission missing — add {permission} to the Business app "
+            "and regenerate the token")
+
+
+def _graph_error_text(resp):
+    """Short plain text for a failed Graph API response (no secrets)."""
+    try:
+        err = resp.json().get("error", {})
+        msg = err.get("message", "")
+        if msg:
+            return f"HTTP {resp.status_code} — {msg}"[:200]
+    except (ValueError, AttributeError):
+        pass
+    return f"HTTP {resp.status_code} — {resp.text[:200]}"
+
+
+def check_ig_permission(permission, token=None):
+    """True when `permission` is granted on the token.
+
+    Raises UploadError when the token is missing, when the API call
+    fails, or — loudly, never a silent False — when the permission is
+    NOT granted.
+    """
+    token = token or _env("INSTAGRAM_ACCESS_TOKEN")
+    if not token:
+        raise UploadError(
+            "Instagram not connected yet — Instagram token setup ekhono "
+            "complete hoy ni. Setup hoye gele abar try koro.")
+    try:
+        resp = requests.get(
+            f"{GRAPH_API}/me/permissions?access_token={token}",
+            timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"Instagram permission check-e network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "Instagram permission check fail korlo ("
+            f"{_graph_error_text(resp)}).")
+    try:
+        data = resp.json().get("data", [])
+    except (ValueError, AttributeError):
+        raise UploadError("Instagram permission-er reply bujhte parlam na.")
+    for entry in data:
+        if (entry.get("permission") == permission
+                and entry.get("status") == "granted"):
+            return True
+    raise UploadError(ig_permission_missing_message(permission))
+
+
+def _ig_get(url, params, what):
+    """GET a Graph endpoint; raises UploadError on any failure."""
+    try:
+        resp = requests.get(url, params=params, timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"Instagram {what}-e network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            f"Instagram {what} fail korlo ({_graph_error_text(resp)}).")
+    try:
+        return resp.json()
+    except ValueError:
+        raise UploadError(f"Instagram {what}-er reply bujhte parlam na.")
+
+
+def list_ig_comments(limit_media=5, limit_comments=10):
+    """Recent comments on the IG account's recent media.
+
+    Returns a list of {"media_id", "comment_id", "username", "text",
+    "timestamp", "replied"}. Checks the comments permission first.
+    Raises UploadError on any API failure.
+    """
+    check_ig_permission(IG_PERM_COMMENTS)
+    token = _env("INSTAGRAM_ACCESS_TOKEN")
+    ig_id = _env("INSTAGRAM_USER_ID")
+    media = _ig_get(
+        f"{GRAPH_API}/{ig_id}/media",
+        {"fields": "id,caption,timestamp,username", "limit": limit_media,
+         "access_token": token},
+        "media list")
+    out = []
+    for item in media.get("data", []):
+        media_id = item.get("id", "")
+        comments = _ig_get(
+            f"{GRAPH_API}/{media_id}/comments",
+            {"fields": "id,text,username,timestamp",
+             "limit": limit_comments, "access_token": token},
+            "comments list")
+        for c in comments.get("data", []):
+            comment_id = c.get("id", "")
+            replies = _ig_get(
+                f"{GRAPH_API}/{comment_id}/replies",
+                {"fields": "id,text,username", "access_token": token},
+                "comment replies")
+            out.append({
+                "media_id": media_id,
+                "comment_id": comment_id,
+                "username": c.get("username", ""),
+                "text": c.get("text", ""),
+                "timestamp": c.get("timestamp", ""),
+                "replied": bool(replies.get("data")),
+            })
+    return out
+
+
+def reply_ig_comment(comment_id, message):
+    """Reply to an IG comment. Returns {"comment_id", "reply_id"}.
+
+    Checks the comments permission first. Raises UploadError on failure.
+    """
+    check_ig_permission(IG_PERM_COMMENTS)
+    token = _env("INSTAGRAM_ACCESS_TOKEN")
+    try:
+        resp = requests.post(
+            f"{GRAPH_API}/{comment_id}/replies",
+            data={"message": message, "access_token": token},
+            timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"Instagram reply-e network error: {exc}")
+    if resp.status_code != 200:
+        raise UploadError(
+            "Instagram comment-e reply dite parlam na ("
+            f"{_graph_error_text(resp)}).")
+    return {"comment_id": comment_id,
+            "reply_id": resp.json().get("id", "")}
+
+
+def list_ig_conversations(limit=10):
+    """Recent IG DMs (via the Page token).
+
+    Returns a list of {"conversation_id", "psid", "name",
+    "last_message", "last_from", "unread_count", "last_time"}.
+    The messages permission is checked first, against the PAGE token.
+    Raises UploadError on any failure.
+    """
+    page_token = _env("FACEBOOK_PAGE_ACCESS_TOKEN")
+    page_id = _env("FACEBOOK_PAGE_ID")
+    if not page_token or not page_id:
+        raise UploadError(
+            "Facebook not connected yet — Facebook token setup ekhono "
+            "complete hoy ni. Setup hoye gele abar try koro.")
+    check_ig_permission(IG_PERM_MESSAGES, token=page_token)
+    convs = _ig_get(
+        f"{GRAPH_API}/{page_id}/conversations",
+        {"platform": "instagram",
+         "fields": "id,participants,messages.limit(1)"
+                   "{message,from,created_time},unread_count",
+         "limit": limit, "access_token": page_token},
+        "conversations list")
+    out = []
+    for c in convs.get("data", []):
+        participants = c.get("participants", {}).get("data", [])
+        other = None
+        for p in participants:
+            if p.get("id") != page_id:
+                other = p
+                break
+        if other is None and participants:
+            other = participants[0]
+        msgs = c.get("messages", {}).get("data", [])
+        last = msgs[0] if msgs else {}
+        last_from = last.get("from", {})
+        out.append({
+            "conversation_id": c.get("id", ""),
+            "psid": (other or {}).get("id", ""),
+            "name": (other or {}).get("name", ""),
+            "last_message": last.get("message", ""),
+            "last_from": (last_from.get("name", "")
+                          or last_from.get("id", "")),
+            "unread_count": c.get("unread_count", 0),
+            "last_time": last.get("created_time", ""),
+        })
+    return out
+
+
+def send_ig_dm(psid, message):
+    """Send an IG DM to a user (by their psid). Returns {"message_id"}.
+
+    Raises UploadError on failure — including a plain message when the
+    24-hour window has passed (the API cannot DM outside it).
+    """
+    page_token = _env("FACEBOOK_PAGE_ACCESS_TOKEN")
+    page_id = _env("FACEBOOK_PAGE_ID")
+    if not page_token or not page_id:
+        raise UploadError(
+            "Facebook not connected yet — Facebook token setup ekhono "
+            "complete hoy ni. Setup hoye gele abar try koro.")
+    try:
+        resp = requests.post(
+            f"{GRAPH_API}/{page_id}/messages",
+            data={"recipient": json.dumps({"id": psid}),
+                  "message": json.dumps({"text": message}),
+                  "access_token": page_token},
+            timeout=30)
+    except requests.RequestException as exc:
+        raise UploadError(f"Instagram DM pathate network error: {exc}")
+    if resp.status_code != 200:
+        try:
+            err = resp.json().get("error", {})
+            code = err.get("code")
+            msg = str(err.get("message", ""))
+        except (ValueError, AttributeError):
+            code, msg = None, resp.text
+        if code == 551 or "24 hour" in msg.lower():
+            raise UploadError(
+                "24-hour window sesh — ei user-ke IG app-e giye reply "
+                "koro (API 24h-er baire DM pathate pare na).")
+        raise UploadError(
+            "Instagram DM pathate parlam na ("
+            f"{_graph_error_text(resp)}).")
+    return {"message_id": resp.json().get("message_id", "")}
