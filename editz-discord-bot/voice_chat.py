@@ -2548,9 +2548,9 @@ class VoiceChat:
 
         If the connection has a DAVE session (protocol_version > 0)
         that is NOT ready: prepare every pending transition; if there
-        is none pending but the session has an established group
-        (epoch is not None), prepare transition 0 as a last resort.
-        If the session has NO group at all (epoch None, nothing
+        is none pending but the session has a REAL group (>1 member),
+        prepare transition 0 as a last resort. If the session has NO
+        usable group at all (nobody in it but ourselves, nothing
         pending), re-init it so a fresh MLS key package is sent — the
         server only creates the group (and sends the welcome that
         triggers prepare) after it sees our key package. Rate-limited
@@ -2602,12 +2602,21 @@ class VoiceChat:
             except Exception:
                 tids = []
             try:
-                established = getattr(session, "epoch", None) is not None
+                members = session.get_user_ids()
             except Exception:
-                established = False
-            if not tids and not established:
+                members = []
+            # A group of only ourselves (or none) cannot hear anyone:
+            # the handshake never completed for the other channel
+            # members. Live (2026-12-04): epoch 0, group [self], status
+            # pending, prepare ran 18x but ready stays False — epoch 0
+            # is NOT an established group (epoch is None only before
+            # ANY welcome; 0 means a group was started but never became
+            # usable). The last-resort prepare(0) below is only for a
+            # REAL group (>1 member) that is not ready yet.
+            group_ok = len(members or []) > 1
+            if not tids and not group_ok:
                 # STUCK HANDSHAKE (proven live 2026-12-04): the session
-                # has no group (epoch None) and no pending transition,
+                # has no usable group and no pending transition,
                 # so prepare_transition is a no-op and the session can
                 # NEVER become ready on its own — the server only
                 # creates the group (and sends the welcome that

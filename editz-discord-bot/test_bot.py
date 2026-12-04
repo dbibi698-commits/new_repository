@@ -2513,9 +2513,9 @@ _asyncio.run(_rec_mgr._reconcile_dave_session(_guild))
 check("reconciler rate-limited to once per 30s",
       _sess_p.prepare_calls == [(3, 1), (9, 1)])
 
-# Reconciler: last-resort prepare(0) when the group is established.
+# Reconciler: last-resort prepare(0) when the group is real (>1 member).
 _rec_mgr2 = VC.VoiceChat(_fbot)
-_sess_lr = _FakeDaveSession(ready=False, epoch=5)
+_sess_lr = _FakeDaveSession(ready=False, epoch=5, group_ids=[1111, 999])
 _rec_mgr2._vcs[111] = _FakeVC2(
     _ch, conn=_FakeDaveConn(dave=1, session=_sess_lr, pending={}))
 _asyncio.run(_rec_mgr2._reconcile_dave_session(_guild))
@@ -2565,6 +2565,26 @@ _rec_mgr3._last_dave_reinit.pop(111, None)
 _asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
 check("reconciler never re-inits a ready session",
       _conn_rdy.reinit_calls == 0)
+# Live case (2026-12-04): epoch 0 + group of only ourselves is NOT an
+# established group — the re-init must fire for it too.
+_sess_e0 = _FakeDaveSession(ready=False, epoch=0, group_ids=[1111])
+_conn_e0 = _FakeReinitConn(dave=1, session=_sess_e0, pending={})
+_rec_mgr3._vcs[111] = _FakeVC2(_ch, conn=_conn_e0)
+_rec_mgr3._connected_since[111] = time.time() - 120
+_rec_mgr3._last_dave_reinit.pop(111, None)
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("reconciler re-inits an epoch-0 group of only ourselves",
+      _conn_e0.reinit_calls == 1)
+# ... and does NOT re-init a real group (>1 member) that is not ready.
+_sess_real = _FakeDaveSession(ready=False, epoch=5, group_ids=[1111, 999])
+_conn_real = _FakeReinitConn(dave=1, session=_sess_real, pending={})
+_rec_mgr3._vcs[111] = _FakeVC2(_ch, conn=_conn_real)
+_rec_mgr3._connected_since[111] = time.time() - 120
+_rec_mgr3._last_dave_reinit.pop(111, None)
+_asyncio.run(_rec_mgr3._reconcile_dave_session(_guild))
+check("reconciler does not re-init a real group (prepare(0) instead)",
+      _conn_real.reinit_calls == 0
+      and _sess_real.prepare_calls == [(0, 1)])
 
 # Reconciler: ready session / version 0 -> nothing to do, never raises.
 _sess_rdy = _FakeDaveSession(ready=True, epoch=5)
