@@ -1813,6 +1813,30 @@ check("ack warm-up passes the short TTS timeout cap",
       _warm_timeouts and all(t == 25 for t in _warm_timeouts)
       and len(_warm_timeouts) == 6)
 
+# Warm-up stagger + retry: first pass 429s everything, retry recovers.
+_orig_gap = VC.VoiceChat.ACK_CLIP_GAP_SECONDS
+VC.VoiceChat.ACK_CLIP_GAP_SECONDS = 0
+_warm2_mgr = VC.VoiceChat(_fbot)
+_warm2_tries = {"n": 0}
+
+
+def _flaky_tts(self, text, voice, agent_key=None, timeout=60):
+    _warm2_tries["n"] += 1
+    if _warm2_tries["n"] <= 6:
+        return None  # first pass: all 429
+    return b"clip-" + agent_key.encode()
+
+
+_orig_warm_tts = VC.VoiceChat._tts_sync
+VC.VoiceChat._tts_sync = _flaky_tts
+_asyncio.run(_warm2_mgr._warm_ack_clips(stagger_unit=0, retry_delay=0))
+VC.VoiceChat._tts_sync = _orig_warm_tts
+VC.VoiceChat.ACK_CLIP_GAP_SECONDS = _orig_gap
+check("ack warm-up retry recovers clips lost to a first-pass 429",
+      set(_warm2_mgr._ack_clips) == {"research", "script", "voice",
+                                     "visual", "editor", "dm"}
+      and _warm2_tries["n"] == 12)
+
 
 class _FakeReader3:
     def __init__(self, active=True, error=None, decryptor=None):
@@ -2610,6 +2634,18 @@ check("keepalive _status accepts the new dave keys",
       _KA._status.get("dave_unencrypted_ok") == 3
       and _KA._status.get("dave_missing_decryptors") == [555]
       and _KA._status.get("dave_ssrc_to_id") == {"1234": 999})
+
+# _push_status: only the Aigent manager publishes top-level /health.
+# Before this fix the six agent managers overwrote the top-level
+# counters with their own — live: dave_decrypt_ok flickering
+# 6 -> 49 -> 6 -> 42 and rtcp_fail 87 -> 52 between reads.
+_KA.set_status(dave_decrypt_ok=999)
+VC.VoiceChat(_fbot, agent_key="voice")._push_status()
+check("agent manager _push_status never overwrites top-level /health",
+      _KA._status.get("dave_decrypt_ok") == 999)
+VC.VoiceChat(_fbot)._push_status()
+check("aigent manager _push_status publishes top-level /health",
+      _KA._status.get("dave_decrypt_ok") == 0)
 
 # keepalive accepts the ratchet-refresh counter (set_status filters
 # unknown keys — without this the counter never reaches /health).

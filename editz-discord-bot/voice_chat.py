@@ -1218,7 +1218,18 @@ class VoiceChat:
         return out
 
     def _push_status(self):
-        """Publish the current voice state to /health (never raises)."""
+        """Publish the current voice state to /health (never raises).
+
+        ONLY the Aigent manager publishes the top-level status: the
+        six agent managers have their own counters, and if they
+        pushed too, /health's top-level numbers would be whichever
+        manager pushed last (live: dave_decrypt_ok flickering
+        6 -> 49 -> 6 -> 42 between reads, rtcp_fail jumping
+        87 -> 52 -> 112). Agent state reaches /health through
+        voice_hub's per-agent aggregate instead (30s loop).
+        """
+        if self.agent_key is not None:
+            return
         try:
             set_health_status(**self.status())
         except Exception:
@@ -1306,20 +1317,50 @@ class VoiceChat:
               f"ffmpeg={self._ffmpeg_ok}")
 
     # -- instant ack -------------------------------------------------
-    async def _warm_ack_clips(self):
+    # Gap between ack-clip Gemini calls: seven managers warming at
+    # once 429s the shared Gemini project (live: every clip failed
+    # HTTP 429 at boot), so the calls are spread out.
+    ACK_CLIP_GAP_SECONDS = 3
+
+    async def _warm_ack_clips(self, stagger_unit=10, retry_delay=45):
         """Pre-generate one short ack clip per agent (own voice each).
 
         Runs once in the background at startup. Each clip is generated
         with that agent's OWN key and cached — later acks cost NO Gemini
         call, they just play the cached bytes. Any failure is silent:
         that agent simply gets no ack clip.
+
+        Staggered on purpose: seven managers warming at once 429s the
+        shared Gemini project (live: every clip failed HTTP 429 at
+        boot). Agent-bound managers wait their turn (agent index x
+        stagger_unit seconds); the Aigent manager warms first, with a
+        gap between clips (see _gen_ack_clips_sync). One retry pass
+        retry_delay seconds later recovers clips lost to a 429.
         """
         try:
+            if self.agent_key is not None and stagger_unit:
+                try:
+                    idx = [a.key for a in AGENTS].index(self.agent_key)
+                except ValueError:
+                    idx = 0
+                await asyncio.sleep(idx * stagger_unit)
             clips = await asyncio.to_thread(self._gen_ack_clips_sync)
             self._ack_clips.update(clips)
             if clips:
                 print(f"[voice] ack clips ready for: "
                       f"{', '.join(sorted(clips))}")
+            missing = [a.key for a in AGENTS
+                       if (self.agent_key is None
+                           or a.key == self.agent_key)
+                       and a.key not in self._ack_clips]
+            if missing:
+                if retry_delay:
+                    await asyncio.sleep(retry_delay)
+                clips = await asyncio.to_thread(self._gen_ack_clips_sync)
+                self._ack_clips.update(clips)
+                if clips:
+                    print(f"[voice] ack clips retry ready for: "
+                          f"{', '.join(sorted(clips))}")
         except Exception as exc:
             print(f"[voice] ack warm-up failed ({exc})")
 
@@ -1355,12 +1396,17 @@ class VoiceChat:
 
     def _gen_ack_clips_sync(self):
         clips = {}
+        attempted = 0
         for agent in AGENTS:
             if (self.agent_key is not None
                     and agent.key != self.agent_key):
                 continue  # agent-bound: only this agent's clip
             if agent.key in self._ack_clips:
                 continue  # already cached — never burn a TTS call twice
+            if attempted:
+                # Spread the Gemini calls (see ACK_CLIP_GAP_SECONDS).
+                time.sleep(self.ACK_CLIP_GAP_SECONDS)
+            attempted += 1
             # Best-effort warm-up: 25s per model attempt, so a slow
             # endpoint cannot stall the whole warm-up for minutes
             # (live: 1 clip in 5 min at the 60s cap). Live replies
