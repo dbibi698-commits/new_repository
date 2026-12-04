@@ -159,7 +159,9 @@ import bot as B
 
 check("flag constants",
       B.GATEWAY_GUILD_MEMBERS_FLAG == 16384
-      and B.GATEWAY_MESSAGE_CONTENT_FLAG == 262144)
+      and B.GATEWAY_MESSAGE_CONTENT_FLAG == 262144
+      and B.GATEWAY_GUILD_MEMBERS_LIMITED_FLAG == 32768
+      and B.GATEWAY_MESSAGE_CONTENT_LIMITED_FLAG == 524288)
 check("no-token import defaults to both intents + voice",
       B.intents.members is True and B.intents.message_content is True
       and B.intents.voice_states is True)
@@ -187,6 +189,19 @@ def fake_get_none(url, headers=None, timeout=None):
     return FakeAppResp(200, 0)
 
 
+def fake_get_limited(url, headers=None, timeout=None):
+    # live value after the user enabled both intents: 565248 (0x8A000)
+    return FakeAppResp(200, 565248)
+
+
+def fake_get_members_limited(url, headers=None, timeout=None):
+    return FakeAppResp(200, 1 << 15)
+
+
+def fake_get_content_limited(url, headers=None, timeout=None):
+    return FakeAppResp(200, 1 << 19)
+
+
 def fake_get_500(url, headers=None, timeout=None):
     return FakeAppResp(500)
 
@@ -205,6 +220,15 @@ check("probe hits applications/@me with Bot token",
 B.requests.get = fake_get_none
 check("probe no bits -> (False, False)",
       B._probe_privileged_intents("x") == (False, False))
+B.requests.get = fake_get_limited
+check("probe limited bits only (565248) -> (True, True)",
+      B._probe_privileged_intents("x") == (True, True))
+B.requests.get = fake_get_members_limited
+check("probe members-limited only -> (True, False)",
+      B._probe_privileged_intents("x") == (True, False))
+B.requests.get = fake_get_content_limited
+check("probe content-limited only -> (False, True)",
+      B._probe_privileged_intents("x") == (False, True))
 B.requests.get = fake_get_500
 check("probe HTTP 500 -> default (True, True)",
       B._probe_privileged_intents("x") == (True, True))

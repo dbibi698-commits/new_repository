@@ -77,8 +77,17 @@ COOLDOWN_SECONDS = 8  # per user, between agent replies
 # previous behavior) and let discord.py raise clearly if the portal
 # really has them off.
 
-GATEWAY_GUILD_MEMBERS_FLAG = 1 << 14    # 16384
-GATEWAY_MESSAGE_CONTENT_FLAG = 1 << 18  # 262144
+# NOTE: for an unverified app Discord reports enabled intents via the
+# LIMITED bits (GATEWAY_*_LIMITED), not the base bits — live check after
+# the user enabled both intents returned flags 565248 (0x8A000) with only
+# the limited bits set, while the gateway still accepts full intents.
+# So an intent counts as enabled when EITHER its base bit OR its limited
+# bit is set; checking base bits only would wrongly downgrade to limited.
+
+GATEWAY_GUILD_MEMBERS_FLAG = 1 << 14           # 16384
+GATEWAY_GUILD_MEMBERS_LIMITED_FLAG = 1 << 15   # 32768
+GATEWAY_MESSAGE_CONTENT_FLAG = 1 << 18         # 262144
+GATEWAY_MESSAGE_CONTENT_LIMITED_FLAG = 1 << 19  # 524288
 
 
 def _probe_privileged_intents(token):
@@ -99,8 +108,13 @@ def _probe_privileged_intents(token):
                   "defaulting to both intents")
             return True, True
         flags = int(resp.json().get("flags", 0))
-        return (bool(flags & GATEWAY_GUILD_MEMBERS_FLAG),
-                bool(flags & GATEWAY_MESSAGE_CONTENT_FLAG))
+        # Enabled = base bit OR limited bit (see note above).
+        return (
+            bool(flags & GATEWAY_GUILD_MEMBERS_FLAG)
+            or bool(flags & GATEWAY_GUILD_MEMBERS_LIMITED_FLAG),
+            bool(flags & GATEWAY_MESSAGE_CONTENT_FLAG)
+            or bool(flags & GATEWAY_MESSAGE_CONTENT_LIMITED_FLAG),
+        )
     except Exception as exc:  # network error, bad JSON, ...
         print(f"[intents] probe failed ({exc}) — defaulting to both intents")
         return True, True
