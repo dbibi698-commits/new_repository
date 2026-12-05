@@ -262,6 +262,205 @@ def register_bot_user(agent_key, user_id):
     _BOT_USER_BY_KEY[agent_key] = user_id
 
 
+# ---------------------------------------------------------------- Round 5 — babble fix
+# Live 2026-12-05 (video + /health): hearing WORKS (user "Hello Bhai"
+# understood, DAVE epoch 28) — the babble is routing/prompt/junk, not
+# deafness. Three proven causes, all hub-level (shared by all 7
+# managers in this process — per-manager state is why each bot acted
+# alone):
+#   * one speaking session finalized by several managers minutes
+#     apart -> each claimed + replied (claim window was 3s);
+#   * junk transcripts ("00:00" from a beep/tone) got spoken prompts;
+#   * a plain "Hello Bhai" got only the agent-picker prompt, never an
+#     answer — the user experienced it as "no reply".
+CLAIM_WINDOW_SECONDS = 10.0   # turn-claim window (was 3.0s — too short)
+DEDUPE_WINDOW_SECONDS = 60.0  # near-identical transcript dedupe window
+VOICE_ERROR_POST_THROTTLE_SECONDS = 300  # one fail-loud post / 5 min
+_SILENT_SPEAKING_CLAIM_SECONDS = 60  # one manager owns a recovery
+_RECENT_TURNS = {}  # (guild_id, user_id) -> [(epoch, normalized)]
+_VOICE_ERROR_POSTS = {}  # (guild_id, signature) -> epoch of last post
+_SILENT_SPEAKING_CLAIMS = {}  # guild_id -> (epoch, claimer_key)
+
+_JUNK_TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$")
+_GREETING_WORDS = {
+    # Roman Banglish / Hindi / English (lowercased, punctuation-free).
+    "hello", "hi", "hey", "hola", "salam", "salaam", "assalamu",
+    "alaikum", "waleikum", "nomoshkar", "namaste", "namaskar",
+    "good", "morning", "afternoon", "evening", "night", "kemon",
+    "khobor", "kemonacho", "kikobor", "kikorcho", "kikoro",
+    "whatsup", "whats", "up", "sup", "yo", "kaise", "ho", "kya",
+    "haal", "haalchaal", "acho", "achen", "valo", "bhalo",
+    # Bangla script.
+    "হ্যালো", "হাই", "সালাম", "আসসালামু", "আলাইকুম", "নমস্কার",
+    "কেমন", "খবর", "কিখবর", "কেমনআছো", "কিকরছো", "শুভ", "সকাল",
+    "বিকাল", "সন্ধ্যা", "ভালো",
+}
+_ADDRESS_WORDS = {
+    "bhai", "boss", "dada", "sir", "jan", "vai", "bhaiya",
+    "ভাই", "বস", "দাদা", "স্যার", "জান",
+}
+_BOT_NAME_WORDS = {
+    "aigent", "agent", "aijent", "ajent", "aigentt",
+    "এজেন্ট", "আইজেন্ট",
+}
+
+
+def _normalize_transcript(text):
+    """Lowercase, strip punctuation, collapse spaces (for dedupe).
+
+    Punctuation is stripped by Unicode CATEGORY (P*), not by \\w:
+    Bangla vowel signs / viramas are category Mn (marks), so a \\w
+    regex would shred "এজেন্ট, হ্যালো" into "এজ ন ট হ য ল" and no
+    Bangla word would ever match. Letters AND marks survive here.
+    """
+    try:
+        lowered = (text or "").lower()
+        import unicodedata
+        cleaned = "".join(
+            ch if not unicodedata.category(ch).startswith("P") else " "
+            for ch in lowered)
+        return re.sub(r"\s+", " ", cleaned).strip()
+    except Exception:
+        return ""
+
+
+def _transcripts_similar(a, b):
+    """True when two transcripts are the same utterance (echo /
+    re-finalization of one speaking session).
+
+    Near-identical = normalized-equal, one contains the other (min
+    3 chars), or difflib ratio >= 0.85. Never raises.
+    """
+    try:
+        na = _normalize_transcript(a)
+        nb = _normalize_transcript(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        if len(na) >= 3 and len(nb) >= 3 and (na in nb or nb in na):
+            return True
+        import difflib
+        return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.85
+    except Exception:
+        return False
+
+
+def is_duplicate_turn(guild_id, user_id, transcript, now=None):
+    """True when a near-identical transcript was already processed
+    for this (guild, user) within DEDUPE_WINDOW_SECONDS.
+
+    The claim window (10s) only dedupes managers that finalize
+    together; echo re-finalizations arrive staggered over a minute,
+    so similarity + a longer window is the second layer. Never raises.
+    """
+    try:
+        now = now if now is not None else time.time()
+        key = (int(guild_id), int(user_id))
+        entries = _RECENT_TURNS.get(key, [])
+        fresh = [(t, n) for t, n in entries
+                 if now - t < DEDUPE_WINDOW_SECONDS]
+        _RECENT_TURNS[key] = fresh
+        return any(_transcripts_similar(transcript, n) for _t, n in fresh)
+    except Exception:
+        return False
+
+
+def record_turn(guild_id, user_id, transcript, now=None):
+    """Remember a processed turn's transcript (for dedupe)."""
+    try:
+        now = now if now is not None else time.time()
+        key = (int(guild_id), int(user_id))
+        norm = _normalize_transcript(transcript)
+        if not norm:
+            return
+        entries = _RECENT_TURNS.get(key, [])
+        entries = [(t, n) for t, n in entries
+                   if now - t < DEDUPE_WINDOW_SECONDS]
+        entries.append((now, norm))
+        _RECENT_TURNS[key] = entries
+    except Exception:
+        pass
+
+
+def _is_junk_transcript(transcript):
+    """True when a transcript is ASR junk, not speech: a timestamp
+    ("00:00" — a beep/tone passing MIN_PEAK), digits only ("0",
+    "00", "123"), punctuation only, or a single character.
+
+    Live 2026-12-05: two managers finalized "00:00" and each spoke
+    a prompt aloud — junk must be discarded SILENTLY (counted, never
+    spoken, never posted). Never raises.
+    """
+    try:
+        text = (transcript or "").strip()
+        if not text:
+            return True
+        if _JUNK_TIMESTAMP_RE.match(text):
+            return True
+        alnum = re.sub(r"[^\w]", "", text, flags=re.UNICODE)
+        if not alnum:
+            return True
+        if alnum.isdigit():
+            return True
+        return len(alnum) < 2
+    except Exception:
+        return False
+
+
+def _is_greeting(transcript):
+    """True when the turn is a plain greeting / small-talk, not a
+    request: after stripping the bot name + address words (bhai /
+    boss / ...), every remaining word is a greeting word and the
+    whole thing is short (<= 5 words).
+
+    "Hello Bhai" / "hi" / "kemon acho" / "good morning" / "এজেন্ট,
+    হ্যালো" -> greeting. "Hello, video upload koro" / "Research
+    Agent, idea dao" -> NOT (request words / agent named — those
+    never reach here anyway, detect_agent routes them first).
+    Never raises.
+    """
+    try:
+        norm = _normalize_transcript(transcript)
+        if not norm:
+            return False
+        words = [w for w in norm.split(" ") if w]
+        words = [w for w in words if w not in _BOT_NAME_WORDS]
+        words = [w for w in words if w not in _ADDRESS_WORDS]
+        if not words or len(words) > 5:
+            return False
+        return all(w in _GREETING_WORDS for w in words)
+    except Exception:
+        return False
+
+
+def _greeting_reply(transcript):
+    """Short conversational answer to a greeting, in the user's own
+    language — the user's own spec (2026-12-04): "Hello boss, ki
+    holo, bolo boss". Bangla script -> Bangla; Banglish markers ->
+    Banglish; otherwise English. Always names the six agents once,
+    so the user knows to call one by name — but as a natural
+    sentence, never the picker prompt.
+    """
+    try:
+        text = transcript or ""
+        if re.search(r"[\u0980-\u09FF]", text):
+            return ("হ্যালো বস, কি হলো, বলো বস! Research, Script, "
+                    "Voice, Visual, Editor, DM — কাকে ডাকবে?")
+        lowered = _normalize_transcript(text)
+        banglish = ("kemon", "khobor", "kikobor", "kikorcho", "kikoro",
+                    "bhai", "boss", "dada", "acho", "korcho", "bhalo",
+                    "valo")
+        if any(w in lowered for w in banglish):
+            return ("Hello boss, ki holo, bolo boss! Research, Script, "
+                    "Voice, Visual, Editor, DM — kaake dakbe?")
+        return ("Hello boss! What can I do for you? Call any agent "
+                "by name — Research, Script, Voice, Visual, Editor, "
+                "or DM.")
+    except Exception:
+        return "Hello boss, ki holo, bolo boss!"
+
+
 def install_dave_handshake_patch():
     """Complete the DAVE handshake discord.py starts but never finishes.
 
@@ -443,6 +642,11 @@ _ZERO_COUNTERS = {
     # seconds of the most recent discard.
     "turns_discarded_short": 0, "turns_discarded_silence": 0,
     "last_discard_peak": 0, "last_discard_seconds": 0.0,
+    # Round 5 — junk + duplicate turns (see _is_junk_transcript /
+    # is_duplicate_turn): ASR junk ("00:00" from a beep) discarded
+    # silently, and echo re-finalizations of one speaking session
+    # dropped as duplicates. Both counted, never spoken.
+    "turns_discarded_junk": 0, "turns_duplicate_dropped": 0,
     # DAVE handshake patch (see install_dave_handshake_patch): how many
     # prepare/execute calls the patch made and how many succeeded.
     "dave_prepare_calls": 0, "dave_prepare_ok": 0,
@@ -814,6 +1018,17 @@ class DaveAwareDecryptor:
         except Exception:
             pass
 
+    def _clear_error(self):
+        """A successful decrypt clears the sticky last error.
+
+        ROUND 5 (DAVE-coordinator finding): _last_error was never
+        cleared, so dave_last_error showed a stale "NoDecryptorForUser"
+        forever and made a healthy session look broken. Any decrypt
+        that returns opus proves the error is stale.
+        """
+        with self._lock:
+            self._last_error = ""
+
     @property
     def last_error(self):
         with self._lock:
@@ -852,6 +1067,7 @@ class DaveAwareDecryptor:
         """Transport-decrypt, then MLS-decrypt -> opus frame bytes."""
         if not self._dave_active():
             self._note("dave_classic_ok")
+            self._clear_error()
             return self.classic.decrypt_rtp(packet)
         try:
             user_id = self.vc._ssrc_to_id.get(packet.ssrc)
@@ -899,12 +1115,14 @@ class DaveAwareDecryptor:
             if "UnencryptedWhenPassthroughDisabled" in str(exc):
                 self._note("dave_unencrypted_ok")
                 self._note("dave_decrypt_ok")
+                self._clear_error()
                 return frame
             # Passthrough: this sender's frames are genuinely
             # unencrypted classic opus — return them as-is.
             try:
                 if session.can_passthrough(user_id):
                     self._note("dave_classic_ok")
+                    self._clear_error()
                     return frame
             except Exception:
                 pass
@@ -935,6 +1153,7 @@ class DaveAwareDecryptor:
                 pass
             raise _CryptoError("dave decrypt failed: %s" % exc) from exc
         self._note("dave_decrypt_ok")
+        self._clear_error()
         return plain
 
     # -- RTCP (best-effort, never on the audio path) -----------------
@@ -1171,10 +1390,10 @@ class VoiceChat:
         self._greet_index = {}  # guild_id -> next greeting agent index
         self._last_greet = {}   # (guild_id, user_id) -> timestamp
         self._selftest = "not_run"
-        # Which TTS engine spoke last (Gemini model name or
-        # "edge-tts:<voice>") — /health shows it, so the next check can
-        # see at a glance whether the bots are speaking via Gemini or
-        # via the Edge fallback, and which agent voice was used.
+        # Which TTS engine spoke last (Gemini model name, "elevenlabs"
+        # or "device-tts") — /health shows it. Edge-TTS is GONE
+        # (strict Jarvis-voice-only rule, user 2026-12-05): the engine
+        # string can never be an Edge voice again.
         self._tts_engine = ""
         # Live counters for /health (see _ZERO_COUNTERS for the fields).
         # Counters reset on restart; that is fine — they prove the LIVE
@@ -1193,7 +1412,6 @@ class VoiceChat:
         self._sink_deaths = {}  # guild_id -> [epoch, ...] reader died
         self._silent_speaking_log = {}  # guild_id -> [epoch, ...]
         self._last_full_reconnect_at = {}  # guild_id -> epoch
-        self._last_full_reconnect_post_at = {}  # guild_id -> epoch
         self._connected_since = {}  # guild_id -> epoch of last connect
         self._udp_keepalive_counter = {}  # guild_id -> int
         self._udp_keepalive_task = None
@@ -2126,9 +2344,9 @@ class VoiceChat:
             return None
         if audio:
             self._bump("tts_ok")
-            # Record which engine spoke (Gemini model or edge-tts:<voice>)
-            # — /health publishes it so the next check shows whether the
-            # bots are on Gemini or on the Edge fallback.
+            # Record which engine spoke (Gemini model, elevenlabs or
+            # device-tts) — /health publishes it so the next check
+            # shows which Jarvis voice source spoke. Edge is gone.
             self._tts_engine = reason
             # A success proves the TTS path is healthy again — clear
             # any stale TTS error (it must not hide behind the
@@ -2659,15 +2877,37 @@ class VoiceChat:
             print(f"[voice] greet-present failed: {exc}")
 
     async def _post_voice_error(self, guild, text):
-        """Post a short fail-loud message to the agents text channel."""
+        """Post a short fail-loud message to the agents text channel.
+
+        ROUND 5 — hub-level throttle: the SAME line is posted at most
+        ONCE per guild per 5 minutes across ALL seven managers
+        (shared _VOICE_ERROR_POSTS). Live 2026-12-05 every manager's
+        watchdog posted "Voice connection-ta notun kore lagalam" on
+        its own, so the user saw the same line again and again. A
+        suppressed repeat is logged, never raised. The line is
+        text-only by design — it is NEVER spoken (no second channel
+        for the same event).
+        """
         try:
+            now = time.time()
+            sig = re.sub(r"\s+", " ", (text or "").strip())[:40]
+            key = (guild.id, sig)
+            last = _VOICE_ERROR_POSTS.get(key, 0)
+            if now - last < VOICE_ERROR_POST_THROTTLE_SECONDS:
+                print(f"[voice] error post suppressed (hub throttle): "
+                      f"'{sig}'")
+                return False
+            _VOICE_ERROR_POSTS[key] = now
             from bot import _target_channel, send_as_agent
             from personas import BY_KEY
             channel = await _target_channel(guild)
             if channel is not None:
                 await send_as_agent(channel, BY_KEY["voice"], text)
+                return True
+            return False
         except Exception as exc:
             print(f"[voice] error post failed: {exc}")
+            return False
 
     def note_speaking(self, guild_id, user_id, ssrc=None):
         """A Discord speaking event arrived for a user (gateway).
@@ -2716,9 +2956,23 @@ class VoiceChat:
             frames_now = self._frames_for_user(guild_id, user_id)
             if frames_now > frames_then:
                 return  # audio IS flowing — all good
+            # ROUND 5 — hub-level recovery claim: all seven managers
+            # see the same speaking event and would EACH re-attach /
+            # reconnect / post. The FIRST manager to claim this guild
+            # owns the recovery for 60s; the others skip silently
+            # (their logs stay per-manager, the ACTIONS are once).
+            now = time.time()
+            _claim_key = getattr(self, "agent_key", None) or "aigent"
+            _prev_claim = _SILENT_SPEAKING_CLAIMS.get(guild_id)
+            if _prev_claim is not None \
+                    and now - _prev_claim[0] < _SILENT_SPEAKING_CLAIM_SECONDS \
+                    and _prev_claim[1] != _claim_key:
+                print(f"[voice] silent-speaking recovery already "
+                      f"claimed by {_prev_claim[1]} — skipping")
+                return
+            _SILENT_SPEAKING_CLAIMS[guild_id] = (now, _claim_key)
             # Log EVERY occurrence (for escalation) even when the text
             # alert is suppressed by the cooldown below.
-            now = time.time()
             log = self._silent_speaking_log.setdefault(guild_id, [])
             log.append(now)
             self._silent_speaking_log[guild_id] = [
@@ -3246,15 +3500,14 @@ class VoiceChat:
             except Exception as exc:
                 print(f"[voice] full-reconnect disconnect failed: {exc}")
         await self.ensure_connected(guild)
-        # Fail-loud, once per minute at most: the user must know the
-        # bot rebuilt its voice connection (and why).
+        # Fail-loud, hub-throttled: _post_voice_error posts this line
+        # at most once per guild per 5 minutes across ALL managers
+        # (Round 5 — the per-manager 60s throttle let seven managers
+        # post the same line seven times). Text only, never spoken.
         try:
-            last_post = self._last_full_reconnect_post_at.get(guild.id, 0)
-            if now - last_post >= 60:
-                self._last_full_reconnect_post_at[guild.id] = now
-                await self._post_voice_error(
-                    guild, "🔄 Voice connection-ta notun kore lagalam — "
-                    "abar bolo, ami shunchi.")
+            await self._post_voice_error(
+                guild, "🔄 Voice connection-ta notun kore lagalam — "
+                "abar bolo, ami shunchi.")
         except Exception:
             pass
         return True
@@ -3322,12 +3575,19 @@ class VoiceChat:
                 self._queue.task_done()
 
     def _claim_turn(self, guild_id, now=None):
-        """Claim this guild's turn for this manager (hub-level, 3s).
+        """Claim this guild's turn for this manager (hub-level, 10s).
 
         First manager to claim a turn owns it; a claim by another
-        manager inside 3.0s loses. The claiming manager itself may
-        re-claim (retries / sequential turns). Returns True when this
-        manager owns the turn. Never raises.
+        manager inside CLAIM_WINDOW_SECONDS loses. The claiming
+        manager itself may re-claim (retries / sequential turns).
+        Returns True when this manager owns the turn. Never raises.
+
+        The window was 3.0s (Round 3) — too short: managers finalize
+        the same speaking session seconds apart, so turns >3s apart
+        were each claimed + processed and several agents replied to
+        one session (live 2026-12-05). The transcript-similarity
+        dedupe (is_duplicate_turn, 60s) is the second layer for
+        re-finalizations that arrive even later.
         """
         try:
             now = now if now is not None else time.time()
@@ -3335,7 +3595,8 @@ class VoiceChat:
             prev = _TURN_CLAIMS.get(guild_id)
             if prev is not None:
                 claimed_at, claimer = prev
-                if now - claimed_at < 3.0 and claimer != key:
+                if now - claimed_at < CLAIM_WINDOW_SECONDS \
+                        and claimer != key:
                     return False
             _TURN_CLAIMS[guild_id] = (now, key)
             return True
@@ -3403,7 +3664,31 @@ class VoiceChat:
                     guild, "⚠️ Sunlam kintu bujhlam na — abar ektu "
                     "jore bolo.")
             return
+        # ROUND 5 — junk transcripts ("00:00" from a beep/tone,
+        # digits-only, punctuation-only) are ASR noise, not speech:
+        # discard SILENTLY — no prompt, no text post, just count it.
+        # Live 2026-12-05 two managers finalized "00:00" and each
+        # spoke a prompt aloud.
+        if _is_junk_transcript(transcript):
+            self._bump("turns_discarded_junk")
+            self._note_turn(transcript, None, "junk-discarded")
+            print(f"[voice] junk transcript discarded: "
+                  f"'{transcript[:40]}'")
+            return
         self._bump("understand_ok")
+        # ROUND 5 — echo dedupe: a speaking session re-finalized by
+        # another manager minutes later (or the user's mic echo of
+        # bot speech) must not become a second reply. Near-identical
+        # transcripts within 60s for the same (guild, user) are one
+        # turn — drop silently, count it. Recorded BEFORE routing so
+        # the next re-finalization sees it.
+        if is_duplicate_turn(guild_id, user_id, transcript):
+            self._bump("turns_duplicate_dropped")
+            self._note_turn(transcript, None, "duplicate-dropped")
+            print(f"[voice] duplicate turn dropped: "
+                  f"'{transcript[:60]}'")
+            return
+        record_turn(guild_id, user_id, transcript)
         # Scheduling by voice ("schedule ... tomorrow 10am") is handled
         # before the name-call rule — a schedule request may not name an
         # agent at all. Handled -> done; "need_time" -> asked already.
@@ -3425,23 +3710,58 @@ class VoiceChat:
                 # Voice Agent's manager answers when it exists.
                 print(f"[voice] heard {member.display_name}: "
                       f"'{transcript[:80]}' -> bot itself (Aigent)")
-                self._note_turn(transcript, None, "bot-greeting")
                 # SURPRISE-A: "Aigent, tumi ki kaj korecho?" — the
                 # bot-name path never reaches _respond_to_turn, so the
                 # work question is answered here (whole-team summary).
                 from bot import _surprise_is_work_question as _is_wq
                 if _is_wq(transcript):
+                    self._note_turn(transcript, None, "bot-greeting")
                     voice_mgr = get_agent_manager("voice")
                     target = (voice_mgr if voice_mgr is not None
                               else self)
                     await target._answer_work_question_as_bot(
                         guild, member, transcript)
                     return
+                # ROUND 5 — a plain greeting to the bot ("Aigent,
+                # hello") gets a SHORT conversational answer in the
+                # user's language, NOT the agent-picker prompt. The
+                # picker prompt is only for real requests that name
+                # no agent.
+                if _is_greeting(transcript):
+                    self._note_turn(transcript, None, "greeting-answer")
+                    voice_mgr = get_agent_manager("voice")
+                    if voice_mgr is not None and voice_mgr is not self:
+                        await voice_mgr._answer_greeting(
+                            guild, member, transcript)
+                    else:
+                        await self._answer_greeting(
+                            guild, member, transcript)
+                    return
+                self._note_turn(transcript, None, "bot-greeting")
                 voice_mgr = get_agent_manager("voice")
                 if voice_mgr is not None and voice_mgr is not self:
                     await voice_mgr._answer_as_bot(guild, member)
                 else:
                     await self._answer_as_bot(guild, member)
+                return
+            # ROUND 5 — a plain greeting / small-talk with no agent
+            # named ("Hello Bhai", "hi", "kemon acho") gets a SHORT
+            # conversational answer — live 2026-12-05 "Hello Bhai"
+            # got only the picker prompt and the user experienced it
+            # as "no reply". The picker prompt is only for understood
+            # REQUESTS that name no agent and are not greetings.
+            if _is_greeting(transcript):
+                print(f"[voice] heard {member.display_name}: "
+                      f"'{transcript[:80]}' — greeting, answering "
+                      f"(not the picker prompt)")
+                self._note_turn(transcript, None, "greeting-answer")
+                voice_mgr = get_agent_manager("voice")
+                if voice_mgr is not None and voice_mgr is not self:
+                    await voice_mgr._answer_greeting(
+                        guild, member, transcript)
+                else:
+                    await self._answer_greeting(
+                        guild, member, transcript)
                 return
             # Nobody called an agent by name — the OLD rule stayed
             # silent here ("do not butt in"). Live 2026-12-04 that
@@ -3690,6 +4010,37 @@ class VoiceChat:
                     f"agent-ke chao?\n" + agents_list_text())
         except Exception as exc:
             print(f"[voice] bot-name text fallback failed: {exc}")
+
+    async def _answer_greeting(self, guild, member, transcript):
+        """Short conversational answer to a plain greeting / small-talk
+        turn ("Hello Bhai", "hi", "kemon acho", "Aigent, hello").
+
+        ROUND 5: the user hears a REAL answer in their own language
+        ("Hello boss, ki holo, bolo boss" — their own spec), not the
+        agent-picker prompt. Spoken in the Voice Agent's voice
+        (Sulafat); if speaking fails (e.g. Gemini TTS 429 with no
+        Jarvis voice left), the line is posted as text instead —
+        never silence, never a foreign voice.
+        """
+        from personas import BY_KEY
+        voice_agent = BY_KEY["voice"]
+        line = _greeting_reply(transcript)
+        spoken = False
+        try:
+            spoken = await self._speak(guild, line, voice_agent.voice,
+                                       agent_key="voice")
+        except Exception as exc:
+            print(f"[voice] greeting answer failed: {exc}")
+            self._set_error(f"greeting answer failed: {exc}")
+        if spoken:
+            return
+        try:
+            from bot import _target_channel, send_as_agent
+            channel = await _target_channel(guild)
+            if channel is not None:
+                await send_as_agent(channel, voice_agent, line)
+        except Exception as exc:
+            print(f"[voice] greeting text fallback failed: {exc}")
 
     async def _reply_fallback(self, guild, agent, transcript="",
                               reason=""):

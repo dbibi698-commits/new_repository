@@ -352,11 +352,17 @@ async def ask_agent(channel, agent, question):
 # ---------------------------------------------------------------- join greeting (first-class)
 
 async def greet_member(guild, member, kind="join"):
-    """All 6 agents greet `member` in the agents channel.
+    """Greet `member` in the agents channel.
 
-    kind="join"        -> member just joined the server
-    kind="voice"       -> member just joined a voice channel
+    kind="join"        -> member just joined the server (all 6 agents)
+    kind="voice"       -> member just joined a voice channel (ONE line)
     kind="replay"      -> !greet command
+
+    ROUND 5: a VOICE join posts ONE short line only. The old code
+    posted the header + all six agents' welcome_back texts (7
+    messages) on EVERY voice join — text-channel babble on top of
+    the spoken greeting. The spoken greeting (one agent, hub
+    cooldown) already welcomes the member by voice.
     """
     try:
         channel = await _target_channel(guild)
@@ -370,6 +376,7 @@ async def greet_member(guild, member, kind="join"):
         if kind == "voice":
             await channel.send(
                 f"🎧 {mention} voice channel-e elo! Team ready — naam dhore dako! 👇")
+            return
         elif kind == "join":
             await channel.send(
                 f"🎉 {mention} server-e elo! **Editz Agents** team tomake welcome janacche 👇")
@@ -403,6 +410,14 @@ async def on_voice_state_update(member, before, after):
         print(f"[voice-join] {member} joined voice #{after.channel.name}")
         try:
             voice_hub.note_user_activity(member.guild.id)
+        except Exception:
+            pass
+        # ROUND 5 — hub human presence (for the ambient gate): a
+        # human in voice must silence ambient talk even if the
+        # channel member list is stale. Bots never count.
+        try:
+            if not getattr(member, "bot", False):
+                voice_hub.note_human_join(member.guild.id, member.id)
         except Exception:
             pass
         manager = voice_chat.get_manager(bot)
@@ -459,6 +474,16 @@ async def on_voice_state_update(member, before, after):
                         member.guild, member, after.channel)
         except Exception as exc:
             print(f"[voice-greet] error: {exc}")
+    # A LEAVE (was in a voice channel, now in none) clears the hub
+    # human-presence flag, so ambient talk may resume for the guild.
+    # ROUND 5 — without this the presence set never empties and
+    # ambient would stay off forever after one visit.
+    elif before.channel is not None and after.channel is None:
+        try:
+            if not getattr(member, "bot", False):
+                voice_hub.note_human_leave(member.guild.id, member.id)
+        except Exception:
+            pass
 
 
 @bot.event
@@ -472,6 +497,14 @@ async def on_voice_member_speaking_state(member, ssrc, state):
     try:
         if member is None or member.bot or member.id == bot.user.id:
             return
+        # ROUND 5 — a human speaking refreshes the hub presence
+        # stamp, so ambient stays off while they talk even if the
+        # join event was missed.
+        try:
+            voice_hub.note_human_voice_activity(member.guild.id,
+                                                member.id)
+        except Exception:
+            pass
         manager = voice_chat.get_manager(bot)
         if manager is not None:
             # Count EVERY speaking event (start or stop): this proves

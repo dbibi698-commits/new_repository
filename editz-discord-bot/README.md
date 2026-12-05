@@ -288,11 +288,10 @@ long-lived (revoke na korle).
   project-e, tai free-tier TTS quota sesh hole 3-ta model-i ek sathe
   429 dey — tokhon chain cholte thake: (2) ElevenLabs (Jarvis-er premium
   voice, SUDHU tokhon-i jokhon env-e key + voice id bosano ache — na
-  thakle cleanly skip, kokhono key chawa hoy na), (3) Edge TTS
-  (Microsoft, free, key lage na) — prottek agent NIJER Bengali neural
-  voice-e (bn-IN/bn-BD sudhu, kokhono mr-IN na), SSML-e manush-er moto
-  pause diye (sentence-er majhe 350ms, !/?-er pore 450ms, comma-te 150ms),
-  (4) device TTS (local engine, last resort). Bola reply choto rakha hoy
+  thakle cleanly skip, kokhono key chawa hoy na), (3) device TTS
+  (local engine, last resort). Edge TTS CHAIN-E NEI (user 2026-12-05:
+  Edge Jarvis-er voice na — shob Gemini 429 hole bot voice-e chup
+  thake, reply text-e post kore). Bola reply choto rakha hoy
   (max 3 sentence / 600 char) — full reply text-e post hoy. Gemini quota
   fire ele bot nije theke Gemini-te fire jay. `/health`-e `tts_engine`
   dekhay kon engine-e bolche, ar `last_voice_error`-e kon model/key 429

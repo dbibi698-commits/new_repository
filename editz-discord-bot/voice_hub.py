@@ -43,6 +43,62 @@ _LOCAL_MANAGERS = {}        # agent_key -> VoiceChat manager
 _LAST_USER_ACTIVITY = {}    # guild_id -> epoch of last human voice activity
 _LAST_AMBIENT = {}          # guild_id -> epoch of last ambient exchange
 _AMBIENT_INDEX = {}         # guild_id -> round-robin speaker index
+# ROUND 5 — hub human presence: guild_id -> {user_id: last_seen_epoch}.
+# Join/leave events (bot.py) + speaking events keep it fresh; the
+# ambient gate consults it ALONGSIDE the channel member list, because
+# a stale member list alone let ambient talk fire while the user sat
+# in the channel (live 2026-12-05 video). Entries older than
+# _HUMAN_PRESENT_MAX_AGE are stale (a restart / missed leave must
+# never silence ambient forever); the live member list is the other
+# half of the gate, so a quiet-but-present user still blocks it.
+_HUMAN_PRESENT = {}         # guild_id -> {user_id: last_seen_epoch}
+_HUMAN_PRESENT_MAX_AGE = 600  # seconds
+
+
+def note_human_join(guild_id, user_id):
+    """A human joined voice in this guild (bot.py join event)."""
+    try:
+        _HUMAN_PRESENT.setdefault(int(guild_id), {})[int(user_id)] = \
+            time.time()
+    except Exception:
+        pass
+
+
+def note_human_leave(guild_id, user_id):
+    """A human left voice in this guild (bot.py leave event)."""
+    try:
+        members = _HUMAN_PRESENT.get(int(guild_id))
+        if members is not None:
+            members.pop(int(user_id), None)
+    except Exception:
+        pass
+
+
+def note_human_voice_activity(guild_id, user_id):
+    """A human spoke in this guild — refresh their presence stamp."""
+    try:
+        members = _HUMAN_PRESENT.get(int(guild_id))
+        if members is not None and int(user_id) in members:
+            members[int(user_id)] = time.time()
+        else:
+            note_human_join(guild_id, user_id)
+    except Exception:
+        pass
+
+
+def human_present_in(guild_id, now=None):
+    """True when a human is (recently) in voice in this guild.
+
+    Presence entries older than _HUMAN_PRESENT_MAX_AGE do not count
+    (missed leave / restart). Never raises.
+    """
+    try:
+        now = now if now is not None else time.time()
+        members = _HUMAN_PRESENT.get(int(guild_id), {})
+        return any(now - ts < _HUMAN_PRESENT_MAX_AGE
+                   for ts in members.values())
+    except Exception:
+        return False
 
 
 def register_local_manager(agent_key, manager):
@@ -296,6 +352,45 @@ def _guild_for(managers, guild_id):
     return None
 
 
+def _human_present_now(guild_id, managers, channel):
+    """True when a human is in voice in this guild — any signal.
+
+    ROUND 5 — three layers; any one blocks ambient:
+      (a) live channel member list (non-bot member in the channel);
+      (b) hub presence (join/leave/speaking events, bot.py) — covers
+          a stale member list;
+      (c) a human frame heard in the last 300s on any manager —
+          covers a missed join event entirely. (status() aggregates
+          across guilds, so this is deliberately conservative: a
+          human speaking anywhere recently silences ambient — ambient
+          is non-essential chatter, silence is always safe.)
+    Never raises.
+    """
+    try:
+        for member in list(getattr(channel, "members", None) or []):
+            if not getattr(member, "bot", False):
+                return True
+    except Exception:
+        pass
+    try:
+        if human_present_in(guild_id):
+            return True
+    except Exception:
+        pass
+    try:
+        _cutoff = time.time() - 300
+        for manager in managers:
+            st = (manager.status() or {})
+            if int(st.get("human_frames_received", 0) or 0) > 0 \
+                    and float(st.get("last_human_frame_at", 0)
+                              or st.get("last_frame_at", 0) or 0) \
+                    > _cutoff:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 async def _ambient_for_guild(guild_id, managers, now):
     """One ambient exchange in one guild, when every condition holds.
 
@@ -321,11 +416,9 @@ async def _ambient_for_guild(guild_id, managers, now):
         return
     channel = group[0][2]
     # NEVER with a human in the channel — the join greeting owns that.
-    try:
-        for member in list(getattr(channel, "members", None) or []):
-            if not getattr(member, "bot", False):
-                return
-    except Exception:
+    # ROUND 5: three-layer check (member list + hub presence +
+    # recent human frames), not the member list alone.
+    if _human_present_now(guild_id, [m for _k, m, _c in group], channel):
         return
     if now - _LAST_AMBIENT.get(guild_id, 0.0) < AMBIENT_MIN_INTERVAL:
         return
@@ -369,18 +462,21 @@ async def _ambient_for_guild(guild_id, managers, now):
         return
     # Re-check BEFORE playing: a human may have joined while Gemini
     # was generating. Ambient stops the moment the user joins — never
-    # play agent chatter over a human's arrival.
-    try:
-        for member in list(getattr(channel, "members", None) or []):
-            if not getattr(member, "bot", False):
-                print("[agents] ambient aborted — human joined mid-gen")
-                return
-    except Exception:
+    # play agent chatter over a human's arrival. ROUND 5: the same
+    # three-layer check as the entry gate (member list + hub
+    # presence + recent human frames), and line 2 is re-checked
+    # again after line 1 finishes.
+    if _human_present_now(guild_id, [m for _k, m, _c in group], channel):
+        print("[agents] ambient aborted — human joined mid-gen")
         return
     line1, line2 = parsed
     try:
         if not await speaker_mgr.play_text(guild, line1, speaker.voice,
                                            agent_key=speaker.key):
+            return
+        if _human_present_now(guild_id, [m for _k, m, _c in group],
+                              channel):
+            print("[agents] ambient aborted — human joined mid-line-1")
             return
         await responder_mgr.play_text(guild, line2, responder.voice,
                                       agent_key=responder.key)

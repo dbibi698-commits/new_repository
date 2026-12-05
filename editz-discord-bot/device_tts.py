@@ -15,7 +15,8 @@ stage returns (None, "device-tts: no local engine on this host")
 instantly and the caller fails LOUD with the full chain reason and
 posts the reply as text — never silent, never a canned line. The
 stage exists so the chain is complete and honest: Gemini -> ElevenLabs
--> Edge -> device, exactly like Jarvis.
+-> device, exactly like Jarvis. (Edge TTS was removed 2026-12-05:
+strict Jarvis-voice-only rule — no foreign voice, ever.)
 
 Returns WAV bytes on success (the playback path sniffs the format —
 voice_chat._speak passes suffix=".wav" for this engine). Never

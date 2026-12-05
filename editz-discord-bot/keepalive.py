@@ -74,6 +74,10 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            # Turn-discard diagnostics (voice_chat ListenSink).
            "turns_discarded_short": 0, "turns_discarded_silence": 0,
            "last_discard_peak": 0, "last_discard_seconds": 0.0,
+           # Round 5 — junk + duplicate turns (voice_chat): counted,
+           # never spoken. set_status() only accepts keys listed here,
+           # so these must be present or /health never shows them.
+           "turns_discarded_junk": 0, "turns_duplicate_dropped": 0,
            # DAVE handshake patch counts (voice_chat _HANDSHAKE_STATS).
            "dave_prepare_calls": 0, "dave_prepare_ok": 0,
            "dave_execute_calls": 0, "dave_execute_ok": 0,

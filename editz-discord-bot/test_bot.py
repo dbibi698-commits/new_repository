@@ -954,6 +954,9 @@ check("plain reply error names the cause (429/network/empty/key)",
       and VC._plain_reply_error("") == "karon jana gelo na")
 
 # speak fails -> answer still lands as text
+# (clear the dedupe memory first: the same transcript ran above, and
+# Round 5 dedupe would — correctly — drop the repeat as an echo.)
+VC._RECENT_TURNS.clear()
 VC.generate_text = lambda *a, **k: ("short reply here", "gemini-3.8-flash")
 _vc_mgr._speak = _fake_speak_fail
 _sent_as_agent.clear()
@@ -1030,22 +1033,34 @@ _diag_mgr._speak = _diag_speak_ok
 _diag_mgr._play_ack = _fake_play_ack
 _diag_speak.clear()
 _asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
-check("bot-name turn ('Aigent') gets a spoken greeting, not silence",
-      len(_diag_speak) == 1 and "Aigent" in _diag_speak[0][0]
-      and "kon agent" in _diag_speak[0][0])
+# ROUND 5: a plain greeting to the bot gets a SHORT conversational
+# answer ("Hello boss, ki holo, bolo boss") — NOT the agent-picker
+# prompt. The picker prompt is only for real requests that name no
+# agent. Outcome is "greeting-answer", not "bot-greeting".
+check("bot-name greeting ('Aigent, hello') gets a conversational "
+      "answer, not the picker prompt",
+      len(_diag_speak) == 1 and "Hello boss" in _diag_speak[0][0]
+      and "kon agent" not in _diag_speak[0][0]
+      and _diag_mgr._last_turn.get("outcome") == "greeting-answer")
 check("bot-name greeting uses the Voice Agent's voice (Sulafat)",
       _diag_speak[0][1] == "Sulafat" and _diag_speak[0][2] == "voice")
 
-# TTS down -> the bot-name greeting still lands as text (team list).
+# TTS down -> the greeting answer still lands as text (same line).
+# The dedupe remembers the first "Aigent, hello" turn, so clear it
+# here — the test simulates a LATER turn, not an echo.
+VC._RECENT_TURNS.clear()
 _diag_mgr._speak = _diag_speak_fail
 B.send_as_agent = _fake_send_as_agent
 B._target_channel = _fake_target_channel
-_ch.sent.clear()
+_sent_as_agent.clear()
 _diag_speak.clear()
 _asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
-check("bot-name turn with TTS down still answers as text (team list)",
-      len(_ch.sent) == 1 and "Aigent" in _ch.sent[0]
-      and "Research" in _ch.sent[0])
+check("bot-name greeting with TTS down still answers as text "
+      "(greeting line, Voice Agent)",
+      len(_sent_as_agent) == 1
+      and _sent_as_agent[0][1] == "voice"
+      and "Hello boss" in _sent_as_agent[0][2]
+      and "Research" in _sent_as_agent[0][2])
 B.send_as_agent = _orig_send
 B._target_channel = _orig_target
 
@@ -1081,11 +1096,14 @@ VC.generate_text = _orig_gen_text2
 B.send_as_agent = _orig_send
 B._target_channel = _orig_target
 
-# ---------------------------------------------------------------- unroutable turn: spoken prompt, never silence
+# ---------------------------------------------------------------- unroutable turn: greeting answer, never silence
 # Live 2026-12-04: 3 turns understood, 0 replies — the transcripts
 # named no agent (and did not match the Roman-only bot name), so the
-# old "stay silent" rule swallowed them. An understood human turn
-# now gets a SHORT spoken prompt asking which agent they want.
+# old "stay silent" rule swallowed them. ROUND 5: a plain greeting /
+# small-talk turn ("hello boss, kemon acho") gets a SHORT
+# conversational answer in the user's language — NOT the picker
+# prompt. The picker prompt is only for understood REQUESTS that
+# name no agent and are not greetings.
 print("== unroutable turn ==")
 VC.understand_voice = lambda wav, lines: ("hello boss, kemon acho", None)
 VC.generate_text = lambda *a, **k: ("should not be called", "x")
@@ -1093,21 +1111,26 @@ _diag_mgr._speak = _diag_speak_ok
 _diag_mgr._play_ack = _fake_play_ack
 _diag_speak.clear()
 _asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
-check("unroutable understood turn gets a SPOKEN prompt, not silence",
-      len(_diag_speak) == 1 and "kon agent" in _diag_speak[0][0])
-check("unroutable turn records last_turn (transcript + outcome)",
-      _diag_mgr._last_turn.get("outcome") == "unrouted-prompt"
+check("unroutable greeting turn gets a conversational answer, "
+      "not the picker prompt",
+      len(_diag_speak) == 1 and "Hello boss" in _diag_speak[0][0]
+      and "kon agent" not in _diag_speak[0][0])
+check("unroutable greeting turn records last_turn (transcript + "
+      "outcome)",
+      _diag_mgr._last_turn.get("outcome") == "greeting-answer"
       and "hello boss" in _diag_mgr._last_turn.get("transcript", ""))
 check("last_turn is published in /health status()",
       _diag_mgr.status().get("last_turn", {}).get("outcome")
-      == "unrouted-prompt")
+      == "greeting-answer")
 # Bangla-script bot name-call reaches the greeting end-to-end.
+VC._RECENT_TURNS.clear()
 VC.understand_voice = lambda wav, lines: ("এজেন্ট, হ্যালো", None)
 _diag_speak.clear()
 _asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
-check("Bangla 'এজেন্ট, হ্যালো' turn gets a spoken greeting",
-      len(_diag_speak) == 1 and "Aigent" in _diag_speak[0][0]
-      and _diag_mgr._last_turn.get("outcome") == "bot-greeting")
+check("Bangla 'এজেন্ট, হ্যালো' turn gets a Bangla greeting answer",
+      len(_diag_speak) == 1
+      and "হ্যালো বস" in _diag_speak[0][0]
+      and _diag_mgr._last_turn.get("outcome") == "greeting-answer")
 VC.understand_voice = _orig_understand2
 VC.generate_text = _orig_gen_text2
 
@@ -3431,8 +3454,10 @@ check("turn claim: first manager wins",
       and _mgr_c2._claim_turn(9101, now=1001.0) is False)
 check("turn claim: same manager re-claims",
       _mgr_c1._claim_turn(9101, now=1001.0) is True)
-check("turn claim: expires after 3s",
-      _mgr_c2._claim_turn(9101, now=1004.0) is True)
+check("turn claim: still claimed at 9s (10s window, Round 5)",
+      _mgr_c2._claim_turn(9101, now=1009.0) is False)
+check("turn claim: expires after 10s",
+      _mgr_c2._claim_turn(9101, now=1011.0) is True)
 VC._TURN_CLAIMS.pop(9101, None)
 
 # Bot-turn window: open/closed + known bot ids.
@@ -3553,7 +3578,12 @@ _asyncio.run(_claimer._process_turn(9301, 999, b"fake-wav"))
 check("routing handoff calls the target manager's _respond_to_turn",
       _target_calls == [(999, "Voice Agent, hello", "voice")]
       and _claimer_calls == [])
-VC.understand_voice = lambda wav, lines: ("Aigent, hello", None)
+# Non-greeting bot-name turn ("Aigent, video upload koro") still
+# routes to the voice manager's _answer_as_bot. (A plain greeting
+# like "Aigent, hello" now takes the greeting-answer path instead —
+# see the greeting tests above.)
+VC.understand_voice = lambda wav, lines: ("Aigent, video upload koro",
+                                          None)
 _asyncio.run(_claimer._process_turn(9301, 999, b"fake-wav"))
 check("bot-name turn routes to the voice manager's _answer_as_bot",
       _target_answer == [999] and _claimer_answer == [])
@@ -4393,13 +4423,9 @@ def _fake_tts_all429(url, json=None, timeout=None):
 
 
 _orig_tts_post2 = G.requests.post
-# Stub the Edge fallback here: these two tests assert the GEMINI-only
-# reason (3 models listed, audio None). On a machine where Edge works,
-# the fallback would return audio and _a2/_a3 would not be None — the
-# Edge-fallback behaviour itself is tested separately below.
-_orig_edge_speak = G._edge_speak
-G._edge_speak = lambda text, voice, timeout=60, rate=None, pitch=None: (
-    None, "edge-tts: disabled in test")
+# ROUND 5 (Edge removed): no Edge stub anymore — with all Gemini
+# models 429, generate_speech returns (None, reason) listing only
+# Jarvis voice sources. The reason must never name an Edge voice.
 G.requests.post = _fake_tts_all429
 _a2, _r2 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
@@ -4407,7 +4433,10 @@ check("generate_speech reason lists all models on 429 (2 tries each)",
       _a2 is None and _r2.count("429") == 6
       and all(m in _r2 for m in G.TTS_MODELS)
       and all(f"{m}#1" in _r2 and f"{m}#2" in _r2
-              for m in G.TTS_MODELS))
+              for m in G.TTS_MODELS)
+      and "edge" not in _r2.lower()
+      and not any(v in _r2 for v in ("Tanishaa", "Bashkar",
+                                     "Nabanita", "Pradeep", "Aarohi")))
 
 
 def _fake_tts_mixed(url, json=None, timeout=None):
@@ -4422,8 +4451,8 @@ G.requests.post = _fake_tts_mixed
 _a3, _r3 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
 check("generate_speech reason distinguishes 404 from 429",
-      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 2)
-G._edge_speak = _orig_edge_speak
+      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 2
+      and "edge" not in _r3.lower())
 
 
 # 429 on the first (documented) model retries ONCE on that model,
@@ -4503,98 +4532,32 @@ check("_api_key falls back to shared key when per-agent key missing",
 os.environ.pop("GEMINI_API_KEY_RESEARCH", None)
 os.environ.pop("GEMINI_API_KEY_SCRIPT", None)
 
-# ---------------------------------------------------------------- Edge TTS fallback
-# Live 2026-12-04: all three Gemini TTS models 429 at once (the TTS
-# quota is per-PROJECT and all six keys share one project) — the bots
-# went silent even though they heard fine. generate_speech now falls
-# back to free Edge TTS (no key) after all Gemini models fail; Gemini
-# stays first so it resumes when its quota recovers.
-import edge_tts_fallback as _edge_mod
-
-# REGRESSION (live 2026-12-04, commit a839c6db): the fallback module
-# was named edge_tts.py and SHADOWED the installed edge-tts package,
-# so `import edge_tts` inside _synth_async imported the module itself
-# and every Edge call died with AttributeError ("module 'edge_tts'
-# has no attribute 'Communicate'"). The installed package must expose
-# Communicate AND must not be our module.
-import edge_tts as _edge_pkg
-check("edge-tts package is real (not shadowed by our module)",
-      _edge_pkg is not _edge_mod
-      and hasattr(_edge_pkg, "Communicate"))
-
-check("edge_voice_for covers all six agents (all Bengali)",
-      all(_edge_mod.edge_voice_for(k).endswith("Neural")
-          for k in ("research", "script", "voice", "visual",
-                    "editor", "dm"))
-      and all(_edge_mod.edge_voice_for(k).startswith("bn-")
-              for k in ("research", "script", "voice", "visual",
-                       "editor", "dm"))
-      # Four distinct Bengali voices (Tanishaa/Nabanita shared with
-      # pitch+rate variations) — never a Marathi/Hindi/English voice.
-      and len({_edge_mod.edge_voice_for(k) for k in
-               ("research", "script", "voice", "visual", "editor",
-                "dm")}) == 4)
-check("edge_voice_for maps Gemini voice names + unknown default",
-      _edge_mod.edge_voice_for(None, "Kore") == "bn-IN-TanishaaNeural"
-      and _edge_mod.edge_voice_for(None, "Zephyr") == "bn-BD-NabanitaNeural"
-      and _edge_mod.edge_voice_for(None, "Sulafat") == "bn-IN-BashkarNeural"
-      and _edge_mod.edge_voice_for("nobody") == _edge_mod.EDGE_VOICE_DEFAULT
-      and _edge_mod.edge_voice_for() == _edge_mod.EDGE_VOICE_DEFAULT)
-check("NO non-Bengali Edge voice can be selected (regression: "
-      "mr-IN-AarohiNeural made Bengali incomprehensible live)",
-      all(v.startswith("bn-")
-          for v in _edge_mod.EDGE_VOICE_BY_AGENT.values())
-      and all(spec[0].startswith("bn-")
-              for spec in _edge_mod.EDGE_VOICE_SPEC_BY_AGENT.values()))
-check("shared Bengali voices differ by pitch/rate per agent",
-      _edge_mod.edge_voice_spec_for("editor")[0]
-      == _edge_mod.edge_voice_spec_for("research")[0]
-      and _edge_mod.edge_voice_spec_for("editor")[1:] != \
-      _edge_mod.edge_voice_spec_for("research")[1:]
-      and _edge_mod.edge_voice_spec_for("dm")[0]
-      == _edge_mod.edge_voice_spec_for("script")[0]
-      and _edge_mod.edge_voice_spec_for("dm")[1:] != \
-      _edge_mod.edge_voice_spec_for("script")[1:])
-
-_edge_seen = {}
-
-
-def _fake_edge_ok(text, voice, timeout=60, rate=None, pitch=None):
-    _edge_seen["voice"] = voice
-    _edge_seen["rate"] = rate
-    _edge_seen["pitch"] = pitch
-    return b"EDGE-MP3", f"edge-tts:{voice}"
-
-
-def _fake_edge_fail(text, voice, timeout=60, rate=None, pitch=None):
-    _edge_seen["voice"] = voice
-    return None, f"edge-tts:{voice}: boom"
-
-
-_orig_edge2 = G._edge_speak
+# ---------------------------------------------------------------- NO Edge TTS (Round 5 — strict Jarvis voices)
+# User demand 2026-12-05: the bots speak ONLY with voices from
+# inside Jarvis. Edge TTS is REMOVED entirely (module deleted,
+# requirement dropped, chain step gone) — on all-Gemini-429 with no
+# other Jarvis voice source, generate_speech returns (None, reason)
+# and the caller posts the reply as TEXT; the bot stays silent in
+# voice rather than speaking in a foreign voice.
+check("gemini has no Edge fallback at all (import + attribute gone)",
+      not hasattr(G, "_edge_speak")
+      and not hasattr(G, "_edge_voice_for")
+      and not hasattr(G, "_edge_voice_spec_for")
+      and "edge_tts_fallback" not in dir(G))
 G.requests.post = _fake_tts_all429
-G._edge_speak = _fake_edge_ok
 _ae, _me = G.generate_speech("hi", "Aoede", agent_key="script",
-                              timeout=25)
-check("Edge fallback speaks when all Gemini TTS models 429",
-      _ae == b"EDGE-MP3" and _me == "edge-tts:bn-BD-NabanitaNeural")
-check("Edge fallback uses the CALLED agent's Bengali Edge voice",
-      _edge_seen.get("voice") == "bn-BD-NabanitaNeural")
-_ae2, _me2 = G.generate_speech("hi", "Zephyr", agent_key="dm",
-                               timeout=25)
-check("Edge fallback for DM uses a Bengali voice (never mr-IN)",
-      _me2 == "edge-tts:bn-BD-NabanitaNeural"
-      and _edge_seen.get("voice") == "bn-BD-NabanitaNeural"
-      and _edge_seen.get("rate") == "-5%"
-      and _edge_seen.get("pitch") == "-4Hz")
-G._edge_speak = _fake_edge_fail
-_af, _rf = G.generate_speech("hi", "Aoede", agent_key="script",
-                              timeout=25)
-check("Edge fallback failure still lists every attempt",
-      _af is None and _rf.count("429") == 6
-      and "edge-tts" in _rf
-      and all(m in _rf for m in G.TTS_MODELS))
-G._edge_speak = _orig_edge2
+                             timeout=25)
+check("all-Gemini-429 with no Jarvis voice left returns NO audio",
+      _ae is None and _me is not None
+      and "edge" not in _me.lower()
+      and not any(v in _me for v in ("Tanishaa", "Bashkar",
+                                     "Nabanita", "Pradeep", "Aarohi",
+                                     "Swara", "Sonia"))
+      and _me.count("429") == 6)
+check("all-429 reason still names the Jarvis chain that was tried",
+      all(m in _me for m in G.TTS_MODELS)
+      and "elevenlabs" in _me.lower()
+      and "device-tts" in _me.lower())
 G.requests.post = _orig_tts_post2
 
 
@@ -4636,9 +4599,10 @@ VC.generate_speech = _orig_vc_speech
 # User demand 2026-12-05: voices must be REAL human-like, using ALL
 # the voice types inside JARVIS. Chain (gemini.generate_speech):
 # Gemini TTS (agent's own Jarvis voice + own key) -> ElevenLabs
-# (OPTIONAL, env key only, never asked for) -> Edge TTS Bengali SSML
-# with human-like pauses -> device TTS (last resort). Spoken replies
-# stay short (3 sentences / 600 chars) via _speak.
+# (OPTIONAL, env key only, never asked for) -> device TTS (last
+# resort). ROUND 5: Edge TTS is REMOVED — no foreign voice, ever;
+# on all-429 the bot stays silent in voice and posts text instead.
+# Spoken replies stay short (3 sentences / 600 chars) via _speak.
 print("== round4 jarvis voices ==")
 import jarvis_voices as JV
 import elevenlabs_tts as EL
@@ -4699,93 +4663,12 @@ check("shorten_for_speech caps a single long sentence at 600 chars",
       len(JV.shorten_for_speech("a " * 350)) <= 600
       and JV.shorten_for_speech("a " * 350).strip())
 
-_ssml = _edge_mod.ssml_for("Prothom kotha. Ditiyo kotha! Tritiyo?",
-                           "bn-IN-TanishaaNeural",
-                           rate="+0%", pitch="+0Hz")
-check("SSML has speak/voice/prosody + human pauses between sentences",
-      _ssml.startswith("<speak")
-      and 'name="bn-IN-TanishaaNeural"' in _ssml
-      and "<prosody" in _ssml
-      and '<break time="350ms"/>' in _ssml
-      and '<break time="450ms"/>' in _ssml
-      and 'xml:lang="bn-IN"' in _ssml)
-check("SSML follows the voice locale (bn-BD voice -> bn-BD lang)",
-      'xml:lang="bn-BD"' in _edge_mod.ssml_for(
-          "Hi.", "bn-BD-NabanitaNeural")
-      and 'xml:lang="bn-IN"' in _edge_mod.ssml_for(
-          "Hi.", "bn-IN-BashkarNeural"))
-check("SSML escapes markup, never speaks it",
-      "&lt;b&gt;" in _edge_mod.ssml_for(
-          "a <b> bold", "bn-IN-TanishaaNeural")
-      and "<b>" not in _edge_mod.ssml_for(
-          "a <b> bold", "bn-IN-TanishaaNeural"))
-check("SSML comma gets a short breath break",
-      '<break time="150ms"/>' in _edge_mod.ssml_for(
-          "Ek, dui, tin.", "bn-IN-TanishaaNeural"))
-check("each agent's Edge voice+prosody is distinct (6 sounds)",
-      len({_edge_mod.edge_voice_spec_for(k) for k in
-           ("research", "script", "voice", "visual", "editor",
-            "dm")}) == 6)
-check("SSML voice is Bengali for every agent (never mr-IN)",
-      all(_edge_mod.edge_voice_for(k).startswith("bn-")
-          for k in ("research", "script", "voice", "visual",
-                    "editor", "dm")))
-
-# edge_speak really sends SSML (mock the installed edge-tts package).
-import edge_tts as _edge_pkg
-
-
-class _FakeComm:
-    calls = []
-
-    def __init__(self, text, voice, **kwargs):
-        self.text = text
-        self.voice = voice
-        self.kwargs = kwargs
-        _FakeComm.calls.append((text, voice, kwargs))
-
-    async def stream(self):
-        yield {"type": "audio", "data": b"SSML-MP3"}
-
-
-_orig_comm = _edge_pkg.Communicate
-_FakeComm.calls.clear()
-_edge_pkg.Communicate = _FakeComm
-_ssml_audio, _ssml_reason = _edge_mod.edge_speak(
-    "Prothom kotha. Ditiyo kotha.", "bn-IN-TanishaaNeural",
-    rate="+0%", pitch="+0Hz")
-check("edge_speak sends SSML with breaks, prosody inside (no double "
-      "rate/pitch kwargs)",
-      _ssml_audio == b"SSML-MP3"
-      and _FakeComm.calls[0][0].startswith("<speak")
-      and '<break time="350ms"/>' in _FakeComm.calls[0][0]
-      and _FakeComm.calls[0][2] == {}
-      and _ssml_reason == "edge-tts:bn-IN-TanishaaNeural")
-
-
-class _FakeCommSsmlFail:
-    calls = []
-
-    def __init__(self, text, voice, **kwargs):
-        _FakeCommSsmlFail.calls.append((text, voice, kwargs))
-        if text.startswith("<speak"):
-            raise RuntimeError("ssml rejected")
-
-    async def stream(self):
-        yield {"type": "audio", "data": b"PLAIN-MP3"}
-
-
-_FakeCommSsmlFail.calls.clear()
-_edge_pkg.Communicate = _FakeCommSsmlFail
-_plain_audio, _plain_reason = _edge_mod.edge_speak(
-    "Prothom kotha. Ditiyo kotha.", "bn-IN-TanishaaNeural",
-    rate="+0%", pitch="+0Hz")
-check("SSML rejected -> plain text retried once (never silent)",
-      _plain_audio == b"PLAIN-MP3"
-      and len(_FakeCommSsmlFail.calls) == 2
-      and _FakeCommSsmlFail.calls[0][0].startswith("<speak")
-      and not _FakeCommSsmlFail.calls[1][0].startswith("<speak"))
-_edge_pkg.Communicate = _orig_comm
+# ROUND 5: the Edge SSML tests are GONE with the module — there is
+# no ssml_for / edge_speak / edge_voice_for anywhere anymore. The
+# bots speak only Jarvis voices; SSML pauses died with Edge.
+import importlib.util as _ilu_r5
+check("edge_tts_fallback module is deleted (not importable)",
+      _ilu_r5.find_spec("edge_tts_fallback") is None)
 
 # ElevenLabs: skipped cleanly with no key (no network call at all).
 check("ElevenLabs not configured with no key (all agents)",
@@ -4889,11 +4772,10 @@ DT.subprocess.run = _orig_run
 DT.shutil.which = _orig_which
 
 # Full chain on all-429: every stage listed, in order, own key used.
+# ROUND 5: the chain is Gemini -> ElevenLabs -> device (Edge REMOVED).
 _orig_el_speak = G._elevenlabs_speak
 _orig_dev_speak = G._device_tts_speak
-_orig_edge3 = G._edge_speak
 G.requests.post = _fake_tts_all429
-G._edge_speak = _fake_edge_fail
 G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
     None, "elevenlabs: not configured (no key)")
 G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
@@ -4901,12 +4783,12 @@ G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
 _a6, _r6 = G.generate_speech("hi", "Aoede", agent_key="script",
                              timeout=25)
 check("429 chain lists every stage in order (Gemini -> ElevenLabs "
-      "-> Edge -> device)",
+      "-> device, no Edge)",
       _a6 is None and _r6.count("429") == 6
       and _r6.index("gemini-3.1-flash-tts-preview")
       < _r6.index("elevenlabs: not configured")
-      < _r6.index("edge-tts")
-      < _r6.index("device-tts"))
+      < _r6.index("device-tts")
+      and "edge" not in _r6.lower())
 G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
     b"EL-CHAIN", "elevenlabs")
 # The chain only calls ElevenLabs when it is configured — set the
@@ -4925,12 +4807,11 @@ G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
     b"DEV-WAV", "device-tts:espeak")
 _a8, _m8 = G.generate_speech("hi", "Aoede", agent_key="script",
                              timeout=25)
-check("device TTS is the last resort when Gemini+ElevenLabs+Edge "
-      "all fail",
+check("device TTS is the last resort when Gemini+ElevenLabs "
+      "fail (no Edge step)",
       _a8 == b"DEV-WAV" and _m8 == "device-tts:espeak")
 G._elevenlabs_speak = _orig_el_speak
 G._device_tts_speak = _orig_dev_speak
-G._edge_speak = _orig_edge3
 G.requests.post = _orig_tts_post2
 
 # Chain still uses the agent's OWN Gemini key on every model.
@@ -4945,8 +4826,6 @@ def _fake_tts_all429_keys(url, json=None, timeout=None):
 os.environ["GEMINI_API_KEY_SCRIPT"] = "key-script-test"
 os.environ["GEMINI_API_KEY"] = "key-shared-test"
 G.requests.post = _fake_tts_all429_keys
-G._edge_speak = lambda text, voice, timeout=60, rate=None, \
-    pitch=None: (None, "edge-tts: disabled in test")
 G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
     None, "elevenlabs: not configured (no key)")
 G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
@@ -4957,7 +4836,6 @@ check("chain uses the agent's OWN Gemini key on every model",
       and all(u.endswith("key=key-script-test")
               for u in _tts_key_urls2))
 G.requests.post = _orig_tts_post2
-G._edge_speak = _orig_edge3
 G._elevenlabs_speak = _orig_el_speak
 G._device_tts_speak = _orig_dev_speak
 os.environ.pop("GEMINI_API_KEY_SCRIPT", None)
@@ -5008,6 +4886,216 @@ for _snippet in ("test_social_suite.py", "test_videomaker_suite.py",
     except Exception as exc:
         check(f"snippet suite runs: {_snippet}", False)
         print(f"snippet error: {exc}")
+
+
+# ---------------------------------------------------------------- Round 5 — babble fix
+# Live 2026-12-05 (video + /health): hearing WORKS — the babble is
+# routing/prompt/junk, not deafness. Proven causes + fixes:
+#   * "Hello Bhai" (no agent named) got only the picker prompt;
+#   * junk transcripts ("00:00" from a beep) got spoken prompts;
+#   * claim window 3s let several managers reply to one session;
+#   * every manager posted the watchdog line on its own;
+#   * Edge TTS (not a Jarvis voice) is removed entirely.
+print("== round5 babble fix ==")
+
+# --- unit: junk transcripts, greetings, dedupe -------------------
+check("junk filter: timestamps/digits/punctuation discarded",
+      VC._is_junk_transcript("00:00")
+      and VC._is_junk_transcript("0")
+      and VC._is_junk_transcript("123")
+      and VC._is_junk_transcript("...")
+      and VC._is_junk_transcript("")
+      and not VC._is_junk_transcript("hello boss")
+      and not VC._is_junk_transcript("Research Agent, idea dao"))
+check("greeting detector: plain greetings only",
+      VC._is_greeting("hello")
+      and VC._is_greeting("Hello Bhai")
+      and VC._is_greeting("hi")
+      and VC._is_greeting("kemon acho")
+      and VC._is_greeting("good morning")
+      and VC._is_greeting("এজেন্ট, হ্যালো")
+      and not VC._is_greeting("Hello, video upload koro")
+      and not VC._is_greeting("Research Agent, 5 idea dao")
+      and not VC._is_greeting("Aigent, video upload koro"))
+check("greeting reply speaks the user's language",
+      "হ্যালো বস" in VC._greeting_reply("এজেন্ট, হ্যালো")
+      and "Hello boss, ki holo, bolo boss" in VC._greeting_reply(
+          "hello bhai, kemon acho")
+      and "Hello boss" in VC._greeting_reply("hello"))
+VC._RECENT_TURNS.clear()
+VC.record_turn(8181, 999, "hello boss, kemon acho", now=2000.0)
+check("transcript dedupe: same words 5s later is a duplicate",
+      VC.is_duplicate_turn(8181, 999, "hello boss kemon acho",
+                           now=2005.0) is True)
+check("transcript dedupe: different request is NOT a duplicate",
+      VC.is_duplicate_turn(8181, 999, "Research Agent, 5 idea dao",
+                           now=2006.0) is False)
+check("transcript dedupe: same words after 60s is a NEW turn",
+      VC.is_duplicate_turn(8181, 999, "hello boss kemon acho",
+                           now=2061.0) is False)
+
+# --- junk turn: silent discard, counted, never spoken/posted ----
+_r5_junk_mgr = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(),
+                                                _FakeMember())))
+_r5_junk_mgr._speak = _diag_speak_ok
+_orig_understand_r5 = VC.understand_voice
+_orig_get_mgr_r5 = VC.get_agent_manager
+VC.get_agent_manager = lambda key: None
+VC.understand_voice = lambda wav, lines: ("00:00", None)
+B.send_as_agent = _fake_send_as_agent
+B._target_channel = _fake_target_channel
+_sent_as_agent.clear()
+_diag_speak.clear()
+VC._RECENT_TURNS.clear()
+_before_junk = _r5_junk_mgr._counters["turns_discarded_junk"]
+_asyncio.run(_r5_junk_mgr._process_turn(6161, 999, b"fake-wav"))
+check("junk turn ('00:00') is silently discarded, never spoken",
+      len(_diag_speak) == 0 and len(_sent_as_agent) == 0
+      and _r5_junk_mgr._counters["turns_discarded_junk"]
+      == _before_junk + 1
+      and _r5_junk_mgr._last_turn.get("outcome") == "junk-discarded")
+B.send_as_agent = _orig_send
+B._target_channel = _orig_target
+
+# --- dedupe: two near-identical turns 5s apart -> ONE reply -----
+_r5_dup_mgr = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(),
+                                               _FakeMember())))
+_r5_dup_mgr._speak = _diag_speak_ok
+VC.understand_voice = lambda wav, lines: ("hello boss", None)
+_sent_as_agent.clear()
+_diag_speak.clear()
+VC._RECENT_TURNS.clear()
+_before_dup = _r5_dup_mgr._counters["turns_duplicate_dropped"]
+_asyncio.run(_r5_dup_mgr._process_turn(7171, 999, b"fake-wav"))
+_asyncio.run(_r5_dup_mgr._process_turn(7171, 999, b"fake-wav"))
+check("two near-identical turns 5s apart get ONE reply only",
+      len(_diag_speak) == 1
+      and _r5_dup_mgr._counters["turns_duplicate_dropped"]
+      == _before_dup + 1
+      and _r5_dup_mgr._last_turn.get("outcome") == "duplicate-dropped")
+VC.understand_voice = _orig_understand_r5
+VC.get_agent_manager = _orig_get_mgr_r5
+
+# --- bot audio never creates a turn ------------------------------
+_r5_bot_mem = _FakeMember(999)
+_r5_bot_mem.bot = True
+_r5_bot_guild = _FakeGuild(_FakeChannel(), _r5_bot_mem)
+_r5_bot_guild.id = 5151
+_r5_bot_mgr = VC.VoiceChat(_FakeBot(_r5_bot_guild))
+_r5_understand_calls = []
+VC.understand_voice = lambda wav, lines: (
+    _r5_understand_calls.append(1) or ("hi", None))
+_asyncio.run(_r5_bot_mgr._process_turn(5151, 999, b"fake-wav"))
+check("bot audio never creates a turn (no bot-turn window)",
+      len(_r5_understand_calls) == 0)
+VC.understand_voice = _orig_understand_r5
+
+# --- single greeting per voice join ------------------------------
+B._target_channel = _fake_target_channel
+_ch.sent.clear()
+_asyncio.run(B.greet_member(_guild, _mem, kind="voice"))
+check("voice-join greeting posts exactly ONE line (Round 5)",
+      len(_ch.sent) == 1 and "voice channel-e elo" in _ch.sent[0])
+B._target_channel = _orig_target
+
+# --- ambient silent while a human is present ---------------------
+import voice_hub as _VH5
+_VH5._HUMAN_PRESENT.clear()
+_VH5.note_human_join(9191, 999)
+check("hub presence: a human join marks the guild present",
+      _VH5.human_present_in(9191) is True)
+_VH5.note_human_leave(9191, 999)
+check("hub presence: a human leave clears the guild",
+      _VH5.human_present_in(9191) is False)
+_VH5.note_human_join(9191, 999)
+check("hub presence: a stale entry (>10 min) does not count",
+      _VH5.human_present_in(9191, now=time.time() + 601) is False)
+_VH5._HUMAN_PRESENT.clear()
+_ch_amb = _FakeChannel()
+_ch_amb.members = [_FakeMember(999)]
+check("ambient gate: a human in the channel blocks ambient",
+      _VH5._human_present_now(9191, [], _ch_amb) is True)
+_ch_bot = _FakeMember(555)
+_ch_bot.bot = True
+_ch_amb.members = [_ch_bot]
+check("ambient gate: bots-only channel does not block on members",
+      _VH5._human_present_now(9191, [], _ch_amb) is False)
+_VH5.note_human_join(9191, 999)
+check("ambient gate: hub presence blocks even with a stale "
+      "member list",
+      _VH5._human_present_now(9191, [], _ch_amb) is True)
+_VH5._HUMAN_PRESENT.clear()
+
+
+class _FakeAmbientVC:
+    def __init__(self, channel):
+        self.channel = channel
+
+    def is_connected(self):
+        return True
+
+
+class _FakeAmbientMgr:
+    def __init__(self, channel):
+        self._vcs = {9292: _FakeAmbientVC(channel)}
+
+    def status(self):
+        return {"human_frames_received": 0, "last_frame_at": 0.0}
+
+
+_ch_amb2 = _FakeChannel()
+_ch_amb2.id = 4242
+_ch_amb2.members = [_FakeMember(999)]
+_m1 = _FakeAmbientMgr(_ch_amb2)
+_m2 = _FakeAmbientMgr(_ch_amb2)
+_VH5._LAST_AMBIENT.pop(9292, None)
+_asyncio.run(_VH5._ambient_for_guild(
+    9292, {"research": _m1, "voice": _m2}, time.time()))
+check("ambient exchange never runs while a human is in voice",
+      _VH5._LAST_AMBIENT.get(9292, 0.0) == 0.0)
+
+# --- watchdog fail-loud line: at most once per 5 min ------------
+_r5_err_mgr = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(),
+                                              _FakeMember())))
+B.send_as_agent = _fake_send_as_agent
+B._target_channel = _fake_target_channel
+_sent_as_agent.clear()
+VC._VOICE_ERROR_POSTS.clear()
+_r5_post1 = _asyncio.run(_r5_err_mgr._post_voice_error(
+    _guild, "🔄 Voice connection-ta test line"))
+_r5_post2 = _asyncio.run(_r5_err_mgr._post_voice_error(
+    _guild, "🔄 Voice connection-ta test line"))
+check("watchdog fail-loud line posts at most once per 5 min",
+      _r5_post1 is True and _r5_post2 is False
+      and len(_sent_as_agent) == 1)
+B.send_as_agent = _orig_send
+B._target_channel = _orig_target
+
+# --- new Round 5 counters publish via keepalive ------------------
+import keepalive as _KA5
+_KA5.set_status(turns_discarded_junk=2, turns_duplicate_dropped=1)
+check("keepalive publishes the Round 5 junk/duplicate counters",
+      _KA5._status["turns_discarded_junk"] == 2
+      and _KA5._status["turns_duplicate_dropped"] == 1)
+
+# --- dave_last_error clears on decrypt success (DAVE finding) ---
+_d_counts_r5, _d_bump_r5 = _dave_counts()
+_d_session_r5 = _FakeDaveSession(fail=True)
+_d_dec_r5 = VC.DaveAwareDecryptor(
+    _FakeDaveVC({1234: 999},
+                _FakeDaveConn(dave=1, session=_d_session_r5)),
+    _FakeClassicDecryptor(), bump=_d_bump_r5)
+try:
+    _d_dec_r5.decrypt_rtp(_FakeRTPPacket(1234))
+    _d_err_set = False
+except _TestCryptoError:
+    _d_err_set = True
+check("dave: a decrypt failure sets dave_last_error",
+      _d_err_set and "NoDecryptorForUser" in _d_dec_r5.last_error)
+_d_session_r5._fail = False
+_d_out_r5 = _d_dec_r5.decrypt_rtp(_FakeRTPPacket(1234))
+check("dave: a successful decrypt CLEARS dave_last_error (Round 5)",
+      _d_out_r5 == b"OPUS-FRAME" and _d_dec_r5.last_error == "")
 
 
 # ---------------------------------------------------------------- summary
