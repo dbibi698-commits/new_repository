@@ -1,8 +1,11 @@
 package com.jarvis.ai.tools.closepaw
 
 import android.content.Context
+import com.jarvis.ai.core.GeminiChat
 import com.jarvis.ai.tools.ToolExecutor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -203,7 +206,7 @@ class BackgroundRunner(
     /** Runs several screen-free jobs concurrently (I/O-bound only — never GUI work). */
     suspend fun runParallel(tasks: List<String>, onProgress: (String) -> Unit = {}): List<BackgroundResult> =
         withContext(Dispatchers.IO) {
-            val deferred = tasks.map { t -> kotlinx.coroutines.async { runBackground(t, onProgress) } }
+            val deferred = tasks.map { t -> async { runBackground(t, onProgress) } }
             deferred.awaitAll()
         }
 
@@ -241,20 +244,21 @@ class BackgroundRunner(
                     ?: return BackgroundResult(false, "ffmpeg binary nei — edit background-e hobe na. Visible mode-e CapCut/VN diye koro, ba PC relay koro.")
                 val outName = input.nameWithoutExtension + "-edited.mp4"
                 val job = BackgroundEditor.EditJob(
-                    inputPath = input.absolutePath,
-                    outputPath = File(storage.dir, outName).absolutePath,
+                    input = input.absolutePath,
+                    output = File(storage.dir, outName).absolutePath,
                     captions = if (step.arg.contains("caption", true)) listOf(
-                        BackgroundEditor.Caption(step.arg.substringAfter("caption", "").trim().ifBlank { "JARVIS NOVA" }, 1.0, 4.0)
+                        BackgroundEditor.Caption(step.arg.substringAfter("caption", "").trim().ifBlank { "JARVIS NOVA" }, 1, 4)
                     ) else emptyList()
                 )
-                val argv = BackgroundEditor.buildArgv(ffmpegPath, job)
+                val argv = BackgroundEditor.buildArgv(ffmpegPath.absolutePath, job)
                     ?: return BackgroundResult(false, "Edit-er argument banate parlam na.")
                 val res = ffmpeg.run(argv)
-                if (res.success) {
-                    val outFile = File(job.outputPath)
+                if (res != null && res.exitCode == 0) {
+                    val outFile = File(job.output)
                     BackgroundResult(true, "Edit hoye gelo: ${outFile.name}.", savedFile = outFile)
                 } else {
-                    BackgroundResult(false, "Edit holo na — ${res.error.ifBlank { "ffmpeg error" }}.")
+                    val err = res?.outputTail?.takeLast(300)?.ifBlank { "ffmpeg error" } ?: "ffmpeg error"
+                    BackgroundResult(false, "Edit holo na — $err.")
                 }
             }
             WorkflowChain.StepKind.CAPTION -> {

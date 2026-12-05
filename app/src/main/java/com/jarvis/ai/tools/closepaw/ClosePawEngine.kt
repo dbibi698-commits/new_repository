@@ -247,7 +247,7 @@ class ClosePawEngine(
                 val managerText = "\nCurrent subgoal (${manager.progressText()}): ${manager.current().title}. " +
                     "If THIS subgoal is complete, answer done — the next subgoal will follow."
                 val tipsText = if (tipLines.isNotEmpty()) {
-                    "\nLearned tips from earlier runs of similar tasks:\n" + tipLines.joinToString("\n") { "- ${it.text}" }
+                    "\nLearned tips from earlier runs of similar tasks:\n" + tipLines.joinToString("\n") { "- ${it.lesson}" }
                 } else ""
                 val planRaw = GeminiChat.quick(
                     VisionGrounding.buildPlanPrompt(task, treeJson, historyText, triedText) + managerText + tipsText,
