@@ -102,7 +102,14 @@ _VOICE_SHORT = (
 # "AI Agent" when spoken, and often transcribes as a bare "agent".
 # A turn addressing the BOT (not an agent) must NEVER stay silent —
 # it gets a short greeting asking which agent they want.
-_BOT_NAME_RE = re.compile(r"\baigent\b|\bai\s+agent\b|\baiagent\b",
+# The user speaks Bangla: Gemini transcribes "Aigent" as Bangla-script
+# "এজেন্ট" (or "আইজেন্ট") just as often as Roman "Aigent" — the
+# Bangla form MUST match too, or a Bangla name-call stays silent
+# (live 2026-12-04: 3 turns understood, 0 replies — the transcripts
+# never matched a Roman-only name). Mis-transcriptions "ajent" /
+# "aijent" are covered as well.
+_BOT_NAME_RE = re.compile(r"\baigent\b|\bai\s+agent\b|\baiagent\b"
+                          r"|\bajent\b|\baijent\b",
                           re.IGNORECASE)
 _BOT_GREET_LINE = (
     "Hey {name}! Ami Aigent — kon agent-ke chao? Research, Script, "
@@ -117,6 +124,8 @@ def addresses_bot(transcript):
     "agent" at the start ("Agent, ..."). A bare "agent" elsewhere in
     the sentence ("I need an agent") does NOT count — only the bot's
     name, or "agent" as the addressee at the start / after "hey".
+    The same rule in Bangla script: "এজেন্ট" at the start (or after
+    "হেই") addresses the bot — "আমার এজেন্ট" mid-sentence does not.
     """
     text = (transcript or "").lower()
     if _BOT_NAME_RE.search(text):
@@ -124,6 +133,14 @@ def addresses_bot(transcript):
     if re.match(r"\s*agent\b", text):
         return True
     if re.search(r"\bhey\s+agent\b", text):
+        return True
+    # Bangla-script forms of the bot's name (see _BOT_NAME_RE note).
+    stripped = text.strip()
+    if stripped.startswith("এজেন্ট") or stripped.startswith("আইজেন্ট"):
+        return True
+    if re.search(r"\bহেই\s+এজেন্ট", text):
+        return True
+    if re.search(r"\bআইজেন্ট\b|\bআই\s+এজেন্ট\b", text):
         return True
     return False
 
@@ -372,6 +389,21 @@ _ZERO_COUNTERS = {
     "turns_finalized": 0, "turns_unintelligible": 0,
     "understand_ok": 0, "understand_failed": 0,
     "tts_ok": 0, "tts_failed": 0, "replies_spoken": 0,
+    # Audible ack clips played (instant <1s responses): counted in
+    # replies_spoken too — a user who hears an ack heard a reply,
+    # and the counter must say so (live 2026-12-04: the user heard
+    # the bot speak twice while replies_spoken stayed 0, because
+    # only _speak bumped it and acks go through _play_ack).
+    "acks_spoken": 0,
+    # Human vs bot frames (ListenSink): the total cannot say whether
+    # the frames were the user or bot audio — a HUMAN turn is the
+    # only proof the user was heard.
+    "human_frames_received": 0, "bot_frames_received": 0,
+    # Last understood turn (transcript snippet + routing outcome):
+    # the only way to diagnose "understood but no reply" from
+    # /health without Render logs (live 2026-12-04: 3 turns
+    # understood, 0 replies, and no record of WHY).
+    "last_turn": {},
     "receive_silent_speaking": 0, "last_voice_error": "",
     "last_voice_error_at": "",
     # Receive-path proof (added with the full-reconnect fix): raw UDP
@@ -933,6 +965,29 @@ class DaveAwareDecryptor:
             return plain
 
 
+def _plain_reply_error(reason):
+    """Short plain-Bangla cause for a reply-gen failure (spoken aloud).
+
+    The reason comes from generate_text_retry (a Gemini error string).
+    Never returns the dead-end "try again later" phrasing — the user
+    must hear WHAT failed, not a loop of the same line.
+    """
+    r = (reason or "").strip()
+    if not r:
+        return "karon jana gelo na"
+    low = r.lower()
+    if "429" in low:
+        return "Gemini ekhon 429 dicche — rate limit-e pore geche"
+    if "network" in low:
+        return "network-e golmal holo"
+    if "empty" in low:
+        return "Gemini khali uttor dilo"
+    if "key" in low and ("set kora nei" in low or "missing" in low
+                         or "not set" in low):
+        return "Gemini key-ta bosano nei"
+    return r[:80]
+
+
 # ---------------------------------------------------------------- listen sink
 
 class ListenSink:
@@ -960,6 +1015,12 @@ class ListenSink:
         # the receive path is broken — /health shows it.
         self.frames = 0
         self.frames_by_user = {}
+        # Human vs bot frames: the sink drops bot audio UNLESS a
+        # bot-turn window is open, so an accepted bot frame is real
+        # bot speech (crosstest/ambient) and an accepted human frame
+        # is the user. The split is the proof of WHO was heard.
+        self.frames_human = 0
+        self.frames_bot = 0
         self.last_frame_at = 0.0
 
     @property
@@ -985,6 +1046,10 @@ class ListenSink:
                 self.frames += 1
                 self.frames_by_user[user.id] = \
                     self.frames_by_user.get(user.id, 0) + 1
+                if getattr(user, "bot", False):
+                    self.frames_bot += 1
+                else:
+                    self.frames_human += 1
                 self.last_frame_at = now
                 # Hearing proof: tell the manager a frame arrived, so
                 # a stale "connected, not listening" error clears.
@@ -1150,6 +1215,18 @@ class VoiceChat:
         # starts at 0 — without this, /health shows frames 0 even
         # after the user WAS heard (live: turns finalized, frames 0).
         self._frames_kept = {}
+        # Per-user frames kept across sink re-attaches
+        # (guild_id -> {user_id: count}): the total above saves the
+        # COUNT, but a re-attach wipes frames_by_user — live
+        # 2026-12-04: 105 frames with frames_by_user {} because the
+        # sink was replaced twice. WHO was heard must survive too.
+        self._frames_by_user_kept = {}
+        # Human/bot frame totals kept across sink re-attaches
+        # (guild_id -> (human, bot)): same wipe problem, same fix.
+        self._frames_split_kept = {}
+        # Last understood turn, for /health diagnosis (see
+        # _note_turn): {transcript, agent, outcome, at}.
+        self._last_turn = {}
 
     # -- counters ----------------------------------------------------
     def _bump(self, name, amount=1):
@@ -1205,6 +1282,57 @@ class VoiceChat:
         """
         self._clear_error("watchdog:",
                           "speaking seen but zero audio frames")
+
+    def _note_turn(self, transcript, agent_key, outcome):
+        """Remember the last understood turn for /health diagnosis.
+
+        transcript: what was heard (truncated); agent_key: the agent
+        routed to (or None); outcome: where the turn ENDED —
+        "bot-greeting", "unrouted-prompt", "routed", "reply-spoken",
+        "reply-text-fallback", "reply-failed", "schedule",
+        "work-question", "understand-failed", "unintelligible".
+        Live 2026-12-04, 3 turns were understood and 0 replies
+        spoken, and NOTHING recorded why — this is the record.
+        Never raises.
+        """
+        try:
+            self._last_turn = {
+                "transcript": (transcript or "")[:120],
+                "agent": agent_key,
+                "outcome": outcome,
+                "at": time.strftime("%Y-%m-%d %H:%M:%S",
+                                    time.gmtime()),
+            }
+        except Exception:
+            pass
+
+    def _keep_sink_frames(self, guild_id):
+        """Fold a dying sink's per-user + human/bot frames into the
+        kept totals, so a re-attach / reconnect never wipes WHO was
+        heard (frames_by_user {} with 105 frames, live 2026-12-04).
+        Never raises.
+        """
+        try:
+            sink = self._sinks.get(guild_id)
+            if sink is None:
+                return
+            kept = self._frames_by_user_kept.setdefault(guild_id, {})
+            try:
+                for uid, n in dict(
+                        getattr(sink, "frames_by_user", {}) or {}).items():
+                    kept[int(uid)] = kept.get(int(uid), 0) + int(n or 0)
+            except Exception:
+                pass
+            try:
+                human, bot = self._frames_split_kept.get(
+                    guild_id, (0, 0))
+                self._frames_split_kept[guild_id] = (
+                    human + int(getattr(sink, "frames_human", 0) or 0),
+                    bot + int(getattr(sink, "frames_bot", 0) or 0))
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def note_voice_event(self):
         """A voice-state event arrived (someone joined/left voice)."""
@@ -1614,13 +1742,21 @@ class VoiceChat:
             out["listening"] = False
         try:
             sink = self._sinks.get(guild_id)
-            out["frames"] = int(getattr(sink, "frames", 0) or 0)
+            out["frames"] = int(getattr(sink, "frames", 0) or 0) + int(
+                self._frames_kept.get(guild_id, 0) or 0)
             out["last_frame_at"] = float(
                 getattr(sink, "last_frame_at", 0.0) or 0.0)
-            out["frames_by_user"] = {
-                str(int(k)): int(v)
-                for k, v in dict(
-                    getattr(sink, "frames_by_user", {}) or {}).items()}
+            _fbu = {}
+            for _uid, _n in dict(
+                    self._frames_by_user_kept.get(guild_id, {}) or {}
+                    ).items():
+                _fbu[str(int(_uid))] = (
+                    _fbu.get(str(int(_uid)), 0) + int(_n or 0))
+            for _uid, _n in dict(
+                    getattr(sink, "frames_by_user", {}) or {}).items():
+                _fbu[str(int(_uid))] = (
+                    _fbu.get(str(int(_uid)), 0) + int(_n or 0))
+            out["frames_by_user"] = _fbu
         except Exception:
             out["frames"] = 0
             out["last_frame_at"] = 0.0
@@ -1677,9 +1813,15 @@ class VoiceChat:
             counters["last_frame_at"] = 0.0
         # Per-user frame counts: whose audio actually reached a sink
         # (the total above cannot say whether the 29 frames were bot
-        # tones or the user).
+        # tones or the user). Kept counts from replaced sinks are
+        # merged in — a re-attach must not wipe WHO was heard.
         try:
             _fbu = {}
+            for _gid, _kept in dict(
+                    self._frames_by_user_kept).items():
+                for _uid, _n in dict(_kept or {}).items():
+                    _fbu[str(int(_uid))] = (
+                        _fbu.get(str(int(_uid)), 0) + int(_n or 0))
             for sink in list(self._sinks.values()):
                 for _uid, _n in dict(
                         getattr(sink, "frames_by_user", {}) or {}).items():
@@ -1688,6 +1830,27 @@ class VoiceChat:
             counters["frames_by_user"] = _fbu
         except Exception:
             counters["frames_by_user"] = {}
+        # Human vs bot frames (live sinks + kept): the only proof
+        # the USER was heard, not just bot audio.
+        try:
+            _human = _bot = 0
+            for _gid, (_h, _b) in dict(
+                    self._frames_split_kept).items():
+                _human += int(_h or 0)
+                _bot += int(_b or 0)
+            for sink in list(self._sinks.values()):
+                _human += int(getattr(sink, "frames_human", 0) or 0)
+                _bot += int(getattr(sink, "frames_bot", 0) or 0)
+            counters["human_frames_received"] = _human
+            counters["bot_frames_received"] = _bot
+        except Exception:
+            counters["human_frames_received"] = 0
+            counters["bot_frames_received"] = 0
+        # Last understood turn (transcript + routing outcome).
+        try:
+            counters["last_turn"] = dict(self._last_turn)
+        except Exception:
+            counters["last_turn"] = {}
         # Unknown SSRCs (whose packets the decryptor dropped).
         try:
             _unk = {}
@@ -2012,16 +2175,24 @@ class VoiceChat:
         """Play the cached ack clip for `agent` (instant response).
 
         Returns True when a clip played. No network, no Gemini call —
-        this is what makes the bot answer in under a second.
+        this is what makes the bot answer in under a second. A played
+        ack IS an audible reply: it bumps acks_spoken AND
+        replies_spoken, so the counter tells the truth about what the
+        user heard (live 2026-12-04: the user heard the bot speak
+        twice while replies_spoken stayed 0).
         """
         clip = self._ack_clips.get(agent.key)
         if not clip:
             return False
         try:
-            return await self._play_audio(guild, clip)
+            played = await self._play_audio(guild, clip)
         except Exception as exc:
             print(f"[voice] ack play failed ({exc})")
             return False
+        if played:
+            self._bump("acks_spoken")
+            self._bump("replies_spoken")
+        return played
 
     # -- greet rotation ----------------------------------------------
     def pick_greet_agent(self, guild_id):
@@ -2372,6 +2543,11 @@ class VoiceChat:
                         int(getattr(old_sink, "frames", 0) or 0)
                 except Exception:
                     pass
+                # Keep WHO was heard, not just how much (see
+                # _keep_sink_frames): the per-user map wipes with
+                # the sink, and /health showed frames 105 with
+                # frames_by_user {} because of it.
+                self._keep_sink_frames(guild.id)
             self._sinks.pop(guild.id, None)
             self._ensure_listening(guild, vc)
             try:
@@ -3056,6 +3232,9 @@ class VoiceChat:
         print(f"[voice] FULL reconnect in {guild.name}: {reason}")
         self._set_error(f"full reconnect: {reason}")
         vc = self._vcs.pop(guild.id, None)
+        # Keep WHO was heard before the sink is dropped (see
+        # force_relisten): a reconnect wipes the per-user map.
+        self._keep_sink_frames(guild.id)
         self._sinks.pop(guild.id, None)
         self._detach_udp_probe(guild.id)
         if vc is not None:
@@ -3200,6 +3379,7 @@ class VoiceChat:
             print(f"[voice] understand failed: {exc}")
             self._bump("understand_failed")
             self._set_error(f"understand failed: {exc}")
+            self._note_turn("", None, "understand-failed")
             await self._post_voice_error(
                 guild, "⚠️ Voice Agent sunte parlam na — abar bolo.")
             return
@@ -3207,6 +3387,7 @@ class VoiceChat:
             print(f"[voice] understand error: {exc}")
             self._bump("understand_failed")
             self._set_error(f"understand error: {exc}")
+            self._note_turn("", None, "understand-failed")
             await self._post_voice_error(
                 guild, "⚠️ Voice Agent sunte parlam na — abar bolo.")
             return
@@ -3215,6 +3396,7 @@ class VoiceChat:
             # only bother the user in text when the utterance was long
             # enough to be real speech (> ~1.5s of audio).
             self._bump("turns_unintelligible")
+            self._note_turn("", None, "unintelligible")
             if len(wav_bytes) > 48000:
                 await self._post_voice_error(
                     guild, "⚠️ Sunlam kintu bujhlam na — abar ektu "
@@ -3228,6 +3410,7 @@ class VoiceChat:
             try:
                 if await self._handle_schedule_voice(guild, member,
                                                      transcript):
+                    self._note_turn(transcript, None, "schedule")
                     return
             except Exception as exc:
                 print(f"[voice] schedule voice error: {exc}")
@@ -3241,6 +3424,7 @@ class VoiceChat:
                 # Voice Agent's manager answers when it exists.
                 print(f"[voice] heard {member.display_name}: "
                       f"'{transcript[:80]}' -> bot itself (Aigent)")
+                self._note_turn(transcript, None, "bot-greeting")
                 # SURPRISE-A: "Aigent, tumi ki kaj korecho?" — the
                 # bot-name path never reaches _respond_to_turn, so the
                 # work question is answered here (whole-team summary).
@@ -3258,13 +3442,30 @@ class VoiceChat:
                 else:
                     await self._answer_as_bot(guild, member)
                 return
-            # Nobody called an agent by name — stay silent, do not butt in.
+            # Nobody called an agent by name — the OLD rule stayed
+            # silent here ("do not butt in"). Live 2026-12-04 that
+            # silence was the bug: 3 turns understood, 0 replies,
+            # the user speaking to the bot and getting nothing —
+            # usually because the transcript missed the name (Bangla
+            # script, mis-transcription). A real understood utterance
+            # from a human gets a SHORT spoken prompt asking which
+            # agent they want (same line as the bot-name greeting),
+            # never silence. The Voice Agent's manager answers when
+            # it exists, else this manager.
             print(f"[voice] heard {member.display_name}: "
-                  f"'{transcript[:80]}' — no agent called, staying silent")
+                  f"'{transcript[:80]}' — no agent called, asking "
+                  f"which agent (spoken prompt, not silence)")
+            self._note_turn(transcript, None, "unrouted-prompt")
+            voice_mgr = get_agent_manager("voice")
+            if voice_mgr is not None and voice_mgr is not self:
+                await voice_mgr._answer_as_bot(guild, member)
+            else:
+                await self._answer_as_bot(guild, member)
             return
         # Routing handoff: the called agent's own manager answers (its
         # own voice + key). Scheduling stays on the claiming manager
         # (handled above; it is agent-agnostic).
+        self._note_turn(transcript, agent.key, "routed")
         target = get_agent_manager(agent.key)
         if target is not None and target is not self:
             await target._respond_to_turn(guild, member, transcript, agent)
@@ -3323,24 +3524,23 @@ class VoiceChat:
             except Exception as exc:
                 print(f"[voice] trending context failed: {exc}")
         # Reply from the agent's OWN brain (own key), short + human-like.
+        # generate_text_retry: ONE retry on transient failure (the old
+        # direct generate_text call died on a single 3.8-flash 429
+        # without ever trying 3.5-flash-lite — every turn then fell
+        # into the canned "try again later" fallback, live 2026-12-04).
         question = clean_question(transcript, agent) or transcript
         if trend_ctx:
             question = (trend_ctx + "\n\nUser: " + question + "\n\nShort "
                         "spoken reply: the top-3 trending topics + why "
                         "each could go viral — concise, 1-3 sentences. "
                         "The full list goes to the text channel.")
-        try:
-            reply, _model = await asyncio.to_thread(
-                generate_text, question, agent.system + _VOICE_SHORT,
-                agent_key=agent.key)
-        except Exception as exc:
-            print(f"[voice] reply failed: {exc}")
-            self._set_error(f"reply-gen failed: {exc}")
-            await self._reply_fallback(guild, agent)
-            return
+        reply, reply_error = await asyncio.to_thread(
+            generate_text_retry, question, agent.system + _VOICE_SHORT,
+            agent_key=agent.key)
         if not reply:
-            self._set_error("reply-gen returned empty")
-            await self._reply_fallback(guild, agent)
+            self._set_error(f"reply-gen failed: {reply_error}")
+            await self._reply_fallback(guild, agent, transcript,
+                                       reply_error)
             return
         reply = reply.strip()[:600]
         if work_kind and len(reply) < 520:
@@ -3355,8 +3555,12 @@ class VoiceChat:
                 print(f"[voice] full-work scheduling failed: {exc}")
         spoken = await self._speak(guild, reply, agent.voice,
                                    agent_key=agent.key)
+        if spoken:
+            self._note_turn(transcript, agent.key, "reply-spoken")
         if not spoken:
             # Voice failed — the answer still reaches the user as text.
+            self._note_turn(transcript, agent.key,
+                            "reply-text-fallback")
             self._set_error("reply TTS/playback failed — posted as text")
             try:
                 from bot import _target_channel, send_as_agent
@@ -3486,13 +3690,21 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] bot-name text fallback failed: {exc}")
 
-    async def _reply_fallback(self, guild, agent):
-        """Reply generation failed — never leave the user hanging.
+    async def _reply_fallback(self, guild, agent, transcript="",
+                              reason=""):
+        """Reply generation failed — never leave the user hanging, and
+        never repeat the dead-end canned line.
 
-        Speak a short apology in the agent's own voice; if speaking
-        fails too, post it as text in the agents channel.
+        Live 2026-12-04 the user heard "Ektu pore abar try koro" on
+        EVERY turn: reply-gen died on a single 3.8-flash 429 (the
+        second model was never tried, and there was no retry), and the
+        fallback spoke the same line every time without saying what
+        actually failed. Now the line names the failure plainly, in
+        Bangla, and the turn is recorded as reply-failed so /health
+        shows it (last_turn) instead of hiding it.
         """
-        line = "Ektu pore abar try koro — ami ekhon uttor dite parlam na."
+        line = f"Uttor dite parlam na — {_plain_reply_error(reason)}."
+        self._note_turn(transcript, agent.key, "reply-failed")
         try:
             if await self._speak(guild, line, agent.voice,
                                  agent_key=agent.key):

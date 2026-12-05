@@ -36,6 +36,7 @@ import requests
 
 from edge_tts_fallback import edge_speak as _edge_speak
 from edge_tts_fallback import edge_voice_for as _edge_voice_for
+from edge_tts_fallback import edge_voice_spec_for as _edge_voice_spec_for
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
@@ -131,15 +132,19 @@ def generate_text(prompt, system_prompt="", agent_key=None):
             last_error = f"{model}: HTTP {resp.status_code}"
             continue
         if resp.status_code != 200:
+            # A 429 (or 5xx) on the FIRST model must NOT abort the call:
+            # live 2026-12-04 the reply path died on a 3.8-flash 429
+            # while the second model (3.5-flash-lite) was never tried,
+            # so every turn fell into the "try again later" fallback.
+            # Try the next model; raise only when all have failed.
             last_error = f"{model}: HTTP {resp.status_code}"
-            raise GeminiError(last_error)
+            continue
         text = _extract_text(resp.json())
         if text:
             return text, model
         last_error = f"{model}: empty reply"
     raise GeminiError(
-        "Gemini reply dite parlo na (" + last_error + "). "
-        "Key-ta check koro, ar ektu pore abar try koro."
+        "Gemini reply dite parlo na (" + last_error + ")."
     )
 
 
@@ -188,8 +193,12 @@ def understand_voice(audio_wav_bytes, agent_lines):
             last_error = f"{model}: HTTP {resp.status_code}"
             continue
         if resp.status_code != 200:
+            # Same rule as generate_text: a 429 on the first model must
+            # not abort the call — try the next model first. (Live
+            # 2026-12-04: a lite 429 would have killed understanding
+            # even though 3.8-flash was never tried.)
             last_error = f"{model}: HTTP {resp.status_code}"
-            raise GeminiError(last_error)
+            continue
         text = _extract_text(resp.json())
         transcript, agent_name = _parse_voice_json(text)
         if transcript:
@@ -197,6 +206,10 @@ def understand_voice(audio_wav_bytes, agent_lines):
         last_error = f"{model}: empty/unparseable reply"
     # All models failed or gave nothing usable — stay silent, don't guess.
     print(f"[gemini] voice understand failed ({last_error})")
+    if "HTTP" in last_error or "network error" in last_error:
+        # Every model rejected the request (quota/down) — fail LOUD so
+        # the caller posts the diagnostic instead of silent nothing.
+        raise GeminiError(last_error)
     return "", None
 
 
@@ -259,37 +272,54 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
     # showed only "gemini-3.8-flash-tts: HTTP 429" and nobody could tell
     # whether the first two models 404'd (unavailable) or also 429'd
     # (quota) — that distinction decides the fix.
+    # Each model is tried TWICE before moving on (retry once): a single
+    # transient failure must not kill the agent's own Gemini voice.
+    # A 429 is retried once too — the quota window may just have
+    # reopened, and the retry costs one fast round-trip. After all
+    # retries the Bengali Edge fallback below takes over.
     attempts = []
     for model in TTS_MODELS:
-        try:
-            resp = _post(model, body, agent_key=agent_key, timeout=timeout)
-        except requests.RequestException as exc:
-            attempts.append(f"{model}: {exc}")
-            continue
-        if resp.status_code in (404, 400):
-            attempts.append(f"{model}: HTTP {resp.status_code}")
-            continue
-        if resp.status_code != 200:
-            attempts.append(f"{model}: HTTP {resp.status_code}")
-            continue
-        try:
-            parts = resp.json()["candidates"][0]["content"]["parts"]
-            for part in parts:
-                data = part.get("inlineData", {}).get("data")
-                if data:
-                    return base64.b64decode(data), model
-            attempts.append(f"{model}: 200 but no audio part")
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            attempts.append(f"{model}: bad response ({exc})")
-            continue
+        for attempt_no in (1, 2):
+            try:
+                resp = _post(model, body, agent_key=agent_key,
+                             timeout=timeout)
+            except requests.RequestException as exc:
+                attempts.append(f"{model}#{attempt_no}: {exc}")
+                continue
+            if resp.status_code in (404, 400):
+                attempts.append(
+                    f"{model}#{attempt_no}: HTTP {resp.status_code}")
+                break  # retired/bad model — retrying cannot help
+            if resp.status_code != 200:
+                attempts.append(
+                    f"{model}#{attempt_no}: HTTP {resp.status_code}")
+                continue
+            try:
+                parts = resp.json()["candidates"][0]["content"]["parts"]
+                for part in parts:
+                    data = part.get("inlineData", {}).get("data")
+                    if data:
+                        return base64.b64decode(data), model
+                attempts.append(f"{model}#{attempt_no}: 200 but no audio")
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                attempts.append(
+                    f"{model}#{attempt_no}: bad response ({exc})")
+                continue
+            break  # 200 without audio — retrying the same model is futile
     # All three Gemini models failed — usually HTTP 429: the free-tier
     # TTS quota is per-PROJECT, and all six per-agent keys live in one
     # project, so they exhaust together. Fall back to free Edge TTS
     # (no key, no quota) so the bots can still speak; Gemini stays
     # first in the chain, so it resumes automatically when its quota
-    # recovers. The Edge voice is the called agent's own mapped voice.
-    edge_voice = _edge_voice_for(agent_key, voice)
-    audio, edge_reason = _edge_speak(text, edge_voice, timeout=timeout)
+    # recovers. The Edge voice is the called agent's own mapped
+    # BENGALI voice (bn-IN/bn-BD only, with rate/pitch to distinguish
+    # the two shared voices) — never a Marathi/Hindi/English voice,
+    # which reads Bengali text as gibberish (live 2026-12-04).
+    edge_voice, edge_rate, edge_pitch = _edge_voice_spec_for(
+        agent_key, voice)
+    audio, edge_reason = _edge_speak(
+        text, edge_voice, timeout=timeout, rate=edge_rate,
+        pitch=edge_pitch)
     if audio:
         return audio, f"edge-tts:{edge_voice}"
     attempts.append(edge_reason)

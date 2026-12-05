@@ -150,6 +150,10 @@ def aggregate_agent_status():
             "dave_decrypt_ok": 0,
             "dave_decrypt_fail": 0,
             "turns_finalized": 0,
+            "replies_spoken": 0,
+            "acks_spoken": 0,
+            "human_frames_received": 0,
+            "last_turn": {},
             "dave_session_ready": None,
             "dave_epoch": None,
             "dave_session_status": None,
@@ -169,11 +173,17 @@ def aggregate_agent_status():
             entry["voice_channel"] = status.get("voice_channel")
             entry["listening"] = bool(status.get("listening"))
             for field in ("audio_frames_received", "dave_decrypt_ok",
-                          "dave_decrypt_fail", "turns_finalized"):
+                          "dave_decrypt_fail", "turns_finalized",
+                          "replies_spoken", "acks_spoken",
+                          "human_frames_received"):
                 try:
                     entry[field] = int(status.get(field) or 0)
                 except (TypeError, ValueError):
                     entry[field] = 0
+            try:
+                entry["last_turn"] = dict(status.get("last_turn") or {})
+            except (TypeError, ValueError):
+                entry["last_turn"] = {}
             entry["last_error"] = status.get("last_voice_error") or ""
             entry["dave_session_ready"] = status.get("dave_session_ready")
             entry["dave_epoch"] = status.get("dave_epoch")

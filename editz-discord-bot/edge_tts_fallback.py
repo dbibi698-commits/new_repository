@@ -16,9 +16,25 @@ CHAIN: gemini.generate_speech tries the three Gemini TTS models first
 Gemini stays first, so it resumes automatically the moment its quota
 recovers — Edge is a fallback, not a replacement.
 
-VOICES: one distinct female Edge voice per agent, matching the six
-Gemini voices (all female). en-IN-NeerjaNeural first for the Hinglish /
-Bangla delivery the agents speak; GB/US/AU voices for distinctness.
+VOICES: one distinct BENGALI Edge voice per agent (bn-IN / bn-BD
+only — NEVER a non-Bengali voice). The agents speak Bangla, so a
+Bengali neural voice reads their Bengali text intelligibly; a
+Marathi/Hindi/English voice reading the same Bengali text is
+gibberish (live 2026-12-04: the DM agent's mr-IN-AarohiNeural
+fallback made its Bengali incomprehensible, and the user heard
+"Voice Agent spoke twice but the Bengali could not be understood").
+Microsoft's Bengali neural list has exactly FOUR voices, so two are
+shared — pitch/rate variations make all six distinguishable:
+  research (Kore)   bn-IN-TanishaaNeural  F  +0%  +0Hz
+  script (Aoede)    bn-BD-NabanitaNeural  F  +0%  +0Hz
+  voice (Sulafat)   bn-IN-BashkarNeural   M  +0%  +0Hz
+  visual (Leda)     bn-BD-PradeepNeural   M  +0%  +0Hz
+  editor (Callirrhoe) bn-IN-TanishaaNeural F +5% +6Hz (higher+faster)
+  dm (Zephyr)       bn-BD-NabanitaNeural  F  -5%  -4Hz (lower+slower)
+Every name below was verified against Microsoft's published neural
+voice list (2026-12-04). A wrong voice name fails the synthesis for
+that agent, so never change a name without re-verifying it. The
+test harness asserts every fallback voice starts with "bn-".
 
 FORMAT: Edge returns MP3 bytes, the same format Gemini TTS returns,
 so the playback path (ffmpeg -> opus -> Discord) is unchanged.
@@ -44,27 +60,24 @@ Unit tests mock the edge_tts module.
 import asyncio
 import threading
 
-# agent key -> Edge voice (Gemini voice in brackets). All six are
-# Microsoft NEURAL voices (not robotic concatenative voices), all
-# Indian-region — the user speaks Bangla/Hinglish, so an Indian
-# English / Hindi / Bengali neural voice reads their mixed Roman-script
-# Hinglish-Banglish far more naturally than a US/GB voice. Every name
-# below was verified against Microsoft's published neural voice list
-# (2026-12-04). A wrong voice name fails the synthesis for that agent,
-# so never change a name without re-verifying it.
-EDGE_VOICE_BY_AGENT = {
-    "research": "en-IN-NeerjaNeural",   # Kore
-    "script": "hi-IN-SwaraNeural",      # Aoede
-    "voice": "bn-IN-TanishaaNeural",    # Sulafat
-    "visual": "en-GB-SoniaNeural",      # Leda — was hi-IN-KavyaNeural:
-    # Kavya failed twice live (ConnectionClosedBeforeAudio) while the
-    # other five Edge voices worked, so it is not on the Edge
-    # read-aloud endpoint even though it is in Microsoft's list.
-    # Sonia is a standard Edge voice, proven on the endpoint.
-    "editor": "bn-BD-NabanitaNeural",   # Callirrhoe
-    "dm": "mr-IN-AarohiNeural",         # Zephyr
+# agent key -> (Edge voice, rate, pitch). ALL voices are Bengali
+# (bn-IN / bn-BD) — see the VOICES note above. Two voices are shared
+# (Tanishaa, Nabanita) with pitch/rate variations so all six agents
+# still sound distinct.
+EDGE_VOICE_SPEC_BY_AGENT = {
+    "research": ("bn-IN-TanishaaNeural", "+0%", "+0Hz"),    # Kore
+    "script": ("bn-BD-NabanitaNeural", "+0%", "+0Hz"),      # Aoede
+    "voice": ("bn-IN-BashkarNeural", "+0%", "+0Hz"),        # Sulafat
+    "visual": ("bn-BD-PradeepNeural", "+0%", "+0Hz"),       # Leda
+    "editor": ("bn-IN-TanishaaNeural", "+5%", "+6Hz"),      # Callirrhoe
+    "dm": ("bn-BD-NabanitaNeural", "-5%", "-4Hz"),          # Zephyr
 }
-EDGE_VOICE_DEFAULT = "en-IN-NeerjaNeural"
+# agent key -> Edge voice name (derived from the specs above; kept
+# for callers that only need the name).
+EDGE_VOICE_BY_AGENT = {
+    key: spec[0] for key, spec in EDGE_VOICE_SPEC_BY_AGENT.items()
+}
+EDGE_VOICE_DEFAULT = "bn-IN-TanishaaNeural"
 
 # Gemini voice name -> agent key (for callers that only know the voice).
 _GEMINI_VOICE_TO_AGENT = {
@@ -86,10 +99,30 @@ def edge_voice_for(agent_key=None, gemini_voice=None):
     return EDGE_VOICE_DEFAULT
 
 
-async def _synth_async(text, voice):
+def edge_voice_spec_for(agent_key=None, gemini_voice=None):
+    """The (voice, rate, pitch) Edge spec for an agent.
+
+    Rate/pitch distinguish the two agents that share a Bengali voice
+    (editor shares Tanishaa with research, dm shares Nabanita with
+    script). Never raises; defaults to the research spec.
+    """
+    if agent_key and agent_key in EDGE_VOICE_SPEC_BY_AGENT:
+        return EDGE_VOICE_SPEC_BY_AGENT[agent_key]
+    if gemini_voice and gemini_voice in _GEMINI_VOICE_TO_AGENT:
+        return EDGE_VOICE_SPEC_BY_AGENT[
+            _GEMINI_VOICE_TO_AGENT[gemini_voice]]
+    return EDGE_VOICE_SPEC_BY_AGENT["research"]
+
+
+async def _synth_async(text, voice, rate=None, pitch=None):
     """Collect the MP3 bytes for one utterance. Raises on failure."""
     import edge_tts  # lazy: the bot still imports without the package
-    comm = edge_tts.Communicate(text, voice)
+    kwargs = {}
+    if rate:
+        kwargs["rate"] = rate
+    if pitch:
+        kwargs["pitch"] = pitch
+    comm = edge_tts.Communicate(text, voice, **kwargs)
     buf = bytearray()
     async for chunk in comm.stream():
         if chunk.get("type") == "audio":
@@ -97,14 +130,16 @@ async def _synth_async(text, voice):
     return bytes(buf)
 
 
-def edge_speak(text, voice, timeout=60):
+def edge_speak(text, voice, timeout=60, rate=None, pitch=None):
     """Synthesise `text` with Edge TTS. Returns (mp3_bytes|None, reason).
 
-    Runs the async client on a worker thread with its own event loop,
-    so it is safe to call from any thread — including a thread that
-    already has a running asyncio loop (the voice path calls TTS from
-    asyncio.to_thread workers). Never raises; a timeout or any error
-    returns (None, reason) so the caller can fail loud.
+    rate/pitch are Edge values ("+5%", "+6Hz") — used to distinguish
+    agents that share a Bengali voice. Runs the async client on a
+    worker thread with its own event loop, so it is safe to call from
+    any thread — including a thread that already has a running asyncio
+    loop (the voice path calls TTS from asyncio.to_thread workers).
+    Never raises; a timeout or any error returns (None, reason) so the
+    caller can fail loud.
     """
     if not text or not text.strip():
         return None, "edge-tts: empty text"
@@ -115,7 +150,7 @@ def edge_speak(text, voice, timeout=60):
             loop = asyncio.new_event_loop()
             try:
                 result["out"] = loop.run_until_complete(
-                    _synth_async(text, voice))
+                    _synth_async(text, voice, rate=rate, pitch=pitch))
             finally:
                 loop.close()
         except Exception as exc:  # noqa: BLE001 — surfaced as reason

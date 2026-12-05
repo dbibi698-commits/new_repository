@@ -159,6 +159,32 @@ check("404 falls back to 3.5-flash-lite",
 check("fallback tried both models",
       [u.split("/models/")[1].split(":")[0] for u, _ in calls] ==
       ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+fake_post.fail_first = False
+
+# REGRESSION (live 2026-12-04): a 429 on the FIRST text model used
+# to RAISE immediately, so the reply path never tried the second
+# model — every turn fell into the "try again later" fallback even
+# though 3.5-flash-lite was healthy. A 429 must fall through.
+
+
+def fake_post_429_first(url, json=None, timeout=None):
+    calls.append((url, json))
+    model = url.split("/models/")[1].split(":")[0]
+    if model == "gemini-3.8-flash":
+        return FakeResp(429, {"error": {"message": "quota"}})
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"text": "mock reply"}]}}]})
+
+
+G.requests.post = fake_post_429_first
+calls.clear()
+text, model = G.generate_text("hello", "")
+check("429 on first text model falls back to 3.5-flash-lite",
+      model == "gemini-3.5-flash-lite" and text == "mock reply")
+check("429 fallback tried both models",
+      [u.split("/models/")[1].split(":")[0] for u, _ in calls] ==
+      ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+G.requests.post = fake_post
 
 # TTS: mock an audio part
 tts_calls = []
@@ -361,6 +387,19 @@ _calls = []
 _orig = G.requests.post
 t, a = G.understand_voice(b"fake-wav-bytes", AGENT_LINES)
 check("voice lite 404 falls back to 3.8-flash",
+      t == "Voice Agent, hello" and a == "Voice Agent")
+
+
+def fake_voice_lite429(url, json=None, timeout=None):
+    model = url.split("/models/")[1].split(":")[0]
+    if model == "gemini-3.5-flash-lite":
+        return FakeResp(429, {"error": {"message": "quota"}})
+    return fake_voice_ok(url, json, timeout)
+
+
+G.requests.post = fake_voice_lite429
+t, a = G.understand_voice(b"fake-wav-bytes", AGENT_LINES)
+check("voice lite 429 falls back to 3.8-flash (not raise)",
       t == "Voice Agent, hello" and a == "Voice Agent")
 
 
@@ -896,8 +935,23 @@ _vc_mgr._play_ack = _fake_play_ack
 _vc_mgr._speak = _fake_speak_ok
 _speak_calls.clear()
 _asyncio.run(_vc_mgr._process_turn(111, 999, b"fake-wav"))
-check("reply-gen failure speaks an apology (never silent)",
-      len(_speak_calls) == 1 and "Ektu pore" in _speak_calls[0])
+check("reply-gen failure speaks the PLAIN cause (no canned try-later)",
+      len(_speak_calls) == 1
+      and "parlam na" in _speak_calls[0]
+      and "gemini down" in _speak_calls[0]
+      and "Ektu pore abar try koro" not in _speak_calls[0])
+check("reply-gen failure records last_turn as reply-failed",
+      _vc_mgr._last_turn.get("outcome") == "reply-failed")
+check("plain reply error names the cause (429/network/empty/key)",
+      "429" in VC._plain_reply_error("gemini-3.8-flash: HTTP 429")
+      and "network" in VC._plain_reply_error(
+          "network error: timeout").lower()
+      and "khali" in VC._plain_reply_error("empty reply")
+      and "key" in VC._plain_reply_error(
+          "GEMINI_API_KEY set kora nei").lower()
+      and "Ektu pore" not in VC._plain_reply_error(
+          "gemini-3.8-flash: HTTP 429")
+      and VC._plain_reply_error("") == "karon jana gelo na")
 
 # speak fails -> answer still lands as text
 VC.generate_text = lambda *a, **k: ("short reply here", "gemini-3.8-flash")
@@ -939,6 +993,19 @@ check("addresses_bot: 'Research Agent' is an agent, not the bot",
       VC.addresses_bot("Research Agent, idea dao") is False)
 check("addresses_bot: random text does not address the bot",
       VC.addresses_bot("hello everyone") is False)
+# Bangla-script bot name (live 2026-12-04: Gemini transcribes the
+# user's Bangla "Aigent" as এজেন্ট — a Roman-only match stayed silent
+# on 3 understood turns).
+check("addresses_bot: Bangla 'এজেন্ট, হ্যালো' names the bot",
+      VC.addresses_bot("এজেন্ট, হ্যালো") is True)
+check("addresses_bot: Bangla 'আইজেন্ট' names the bot",
+      VC.addresses_bot("আইজেন্ট, শুনছো") is True)
+check("addresses_bot: Bangla 'হেই এজেন্ট' names the bot",
+      VC.addresses_bot("হেই এজেন্ট, বলো") is True)
+check("addresses_bot: mis-transcribed 'ajent' names the bot",
+      VC.addresses_bot("ajent, hello") is True)
+check("addresses_bot: Bangla 'আমার এজেন্ট' mid-sentence does NOT",
+      VC.addresses_bot("আমার এজেন্ট ভালো কাজ করে") is False)
 
 _diag_bot = _FakeBot(_FakeGuild(_FakeChannel(), _FakeMember()))
 _diag_mgr = VC.VoiceChat(_diag_bot)
@@ -1014,7 +1081,114 @@ VC.generate_text = _orig_gen_text2
 B.send_as_agent = _orig_send
 B._target_channel = _orig_target
 
-# /health counters are present on the manager and on module status().
+# ---------------------------------------------------------------- unroutable turn: spoken prompt, never silence
+# Live 2026-12-04: 3 turns understood, 0 replies — the transcripts
+# named no agent (and did not match the Roman-only bot name), so the
+# old "stay silent" rule swallowed them. An understood human turn
+# now gets a SHORT spoken prompt asking which agent they want.
+print("== unroutable turn ==")
+VC.understand_voice = lambda wav, lines: ("hello boss, kemon acho", None)
+VC.generate_text = lambda *a, **k: ("should not be called", "x")
+_diag_mgr._speak = _diag_speak_ok
+_diag_mgr._play_ack = _fake_play_ack
+_diag_speak.clear()
+_asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
+check("unroutable understood turn gets a SPOKEN prompt, not silence",
+      len(_diag_speak) == 1 and "kon agent" in _diag_speak[0][0])
+check("unroutable turn records last_turn (transcript + outcome)",
+      _diag_mgr._last_turn.get("outcome") == "unrouted-prompt"
+      and "hello boss" in _diag_mgr._last_turn.get("transcript", ""))
+check("last_turn is published in /health status()",
+      _diag_mgr.status().get("last_turn", {}).get("outcome")
+      == "unrouted-prompt")
+# Bangla-script bot name-call reaches the greeting end-to-end.
+VC.understand_voice = lambda wav, lines: ("এজেন্ট, হ্যালো", None)
+_diag_speak.clear()
+_asyncio.run(_diag_mgr._process_turn(111, 999, b"fake-wav"))
+check("Bangla 'এজেন্ট, হ্যালো' turn gets a spoken greeting",
+      len(_diag_speak) == 1 and "Aigent" in _diag_speak[0][0]
+      and _diag_mgr._last_turn.get("outcome") == "bot-greeting")
+VC.understand_voice = _orig_understand2
+VC.generate_text = _orig_gen_text2
+
+# ---------------------------------------------------------------- ack counting + frame attribution
+print("== ack counting + frame attribution ==")
+_ack_mgr = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(), _FakeMember())))
+
+
+async def _ack_play_ok(guild, audio):
+    return True
+
+
+_ack_mgr._play_audio = _ack_play_ok
+_ack_mgr._ack_clips = {"voice": b"clip-bytes"}
+_before_replies = _ack_mgr._counters["replies_spoken"]
+_before_acks = _ack_mgr._counters["acks_spoken"]
+_asyncio.run(_ack_mgr._play_ack(_guild, BY_KEY["voice"]))
+check("a played ack counts as an audible reply (replies_spoken +1)",
+      _ack_mgr._counters["replies_spoken"] == _before_replies + 1
+      and _ack_mgr._counters["acks_spoken"] == _before_acks + 1)
+check("acks_spoken + human/bot frames are in /health status()",
+      "acks_spoken" in _ack_mgr.status()
+      and "human_frames_received" in _ack_mgr.status()
+      and "bot_frames_received" in _ack_mgr.status()
+      and "last_turn" in _ack_mgr.status())
+
+# frames_by_user survives a sink replacement (live: 105 frames with
+# frames_by_user {} because two re-attaches wiped the map).
+_sink_mgr = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(), _FakeMember())))
+
+
+class _FakeSink:
+    def __init__(self):
+        self.frames = 5
+        self.frames_by_user = {999: 5}
+        self.frames_human = 4
+        self.frames_bot = 1
+        self.last_frame_at = 0.0
+
+
+_sink_mgr._sinks[111] = _FakeSink()
+_sink_mgr._keep_sink_frames(111)
+_sink_mgr._sinks.pop(111, None)
+_st = _sink_mgr.status()
+check("frames_by_user survives sink replacement (kept counts merge)",
+      _st.get("frames_by_user", {}).get("999") == 5)
+check("human/bot frame split survives sink replacement",
+      _st.get("human_frames_received") == 4
+      and _st.get("bot_frames_received") == 1)
+
+# ListenSink attributes frames to humans vs bots (a bot frame is
+# only accepted while a bot-turn window is open — pass allow_bot).
+_sink = VC.ListenSink(allow_bot=lambda uid: True)
+_u_human = _FakeMember(uid=999)
+_u_human.bot = False
+_u_bot = _FakeMember(uid=555)
+_u_bot.bot = True
+
+
+class _FakeAudio:
+    pcm = b"\x00\x01" * 100
+
+
+_sink._on_audio(_u_human, _FakeAudio())
+_sink._on_audio(_u_bot, _FakeAudio())
+check("ListenSink splits human vs bot frames",
+      _sink.frames_human == 1 and _sink.frames_bot == 1
+      and _sink.frames_by_user.get(999) == 1
+      and _sink.frames_by_user.get(555) == 1)
+
+# keepalive accepts the new /health keys (the old set_status drops
+# unknown keys silently — the Round-2 trap).
+import keepalive as _KA2
+_KA2.set_status(acks_spoken=2, human_frames_received=3,
+                bot_frames_received=1,
+                last_turn={"transcript": "hi", "agent": None,
+                           "outcome": "routed", "at": "x"})
+check("keepalive publishes acks/human-frames/last_turn",
+      _KA2._status["acks_spoken"] == 2
+      and _KA2._status["human_frames_received"] == 3
+      and _KA2._status["last_turn"]["outcome"] == "routed")
 _st = _diag_mgr.status()
 check("/health status carries all live voice counters",
       all(k in _st for k in ("listening", "voice_state_events_seen",
@@ -1815,7 +1989,10 @@ _tts_audio, _tts_reason = G.generate_speech("hi", "Aoede",
                                             timeout=25)
 check("generate_speech reports the real failure reason per model",
       _tts_audio is None and "429" in _tts_reason
-      and len(_tts_urls) == len(G.TTS_MODELS)
+      and len(_tts_urls) == 2 * len(G.TTS_MODELS)
+      and all(sum(1 for u in _tts_urls
+                  if f"/{m}:generateContent" in u) == 2
+              for m in G.TTS_MODELS)
       and all(t == 25 for t in _tts_timeouts))
 
 # _tts_sync surfaces that reason in last_voice_error, and the ack
@@ -3470,8 +3647,11 @@ check("named schedule: THAT agent speaks + posts as itself",
 B.send_as_agent = _orig_send_as_agent
 B._target_channel = _orig_target
 SCH.SCHEDULE_FILE = _orig_sched_file3
-# Unmatched name in voice: NO agent answers, no Aigent line either
-# (only "Aigent"/"Agent" itself gets the clarification greeting).
+# Unmatched name in voice: NO agent answers — but Aigent DOES give
+# the one short spoken clarification line ("kon agent-ke daklen?").
+# (Live 2026-12-04: the old rule stayed totally silent here, which
+# is exactly "called by name, no reply". The clarification line is
+# Aigent's voice, never an agent's.)
 _g9403 = _FakeGuild(_FakeChannel(), _FakeMember(999))
 _g9403.id = 9403
 _mgr_un = VC.VoiceChat(_FakeBot(_g9403))
@@ -3488,10 +3668,15 @@ async def _fake_un_answer(guild, member):
 
 _mgr_un._respond_to_turn = _fake_un_respond
 _mgr_un._answer_as_bot = _fake_un_answer
+# Isolate the manager registry: a "voice" manager registered by an
+# earlier routing test would answer instead of this manager's fake.
+_saved_voice_mgr = VC._AGENT_MANAGERS.pop("voice", None)
 VC.understand_voice = lambda wav, lines: ("Zebra Agent, hello", None)
 _asyncio.run(_mgr_un._process_turn(9403, 999, b"fake-wav"))
-check("unmatched name: NO agent answers, no Aigent line either",
-      _un_calls == [])
+check("unmatched name: NO agent answers, Aigent clarification speaks",
+      _un_calls == [("answer", None)])
+if _saved_voice_mgr is not None:
+    VC._AGENT_MANAGERS["voice"] = _saved_voice_mgr
 VC.understand_voice = _orig_understand3
 VC._TURN_CLAIMS.pop(9403, None)
 
@@ -3614,6 +3799,8 @@ _agg = VH.aggregate_agent_status()
 _exp_fields = {"token_present", "bot_online", "voice_connected",
                "voice_channel", "listening", "audio_frames_received",
                "dave_decrypt_ok", "dave_decrypt_fail", "turns_finalized",
+               "replies_spoken", "acks_spoken", "human_frames_received",
+               "last_turn",
                "dave_session_ready", "dave_epoch", "dave_session_status",
                "last_error", "guilds"}
 check("aggregate_agent_status shape for missing managers",
@@ -3625,6 +3812,8 @@ check("aggregate_agent_status shape for missing managers",
               and v["audio_frames_received"] == 0
               and v["dave_decrypt_ok"] == 0 and v["dave_decrypt_fail"] == 0
               and v["turns_finalized"] == 0 and v["last_error"] == ""
+              and v["replies_spoken"] == 0 and v["acks_spoken"] == 0
+              and v["human_frames_received"] == 0 and v["last_turn"] == {}
               and v["guilds"] == []
               for v in _agg.values()))
 check("keepalive accepts the agents aggregate key",
@@ -4209,14 +4398,16 @@ _orig_tts_post2 = G.requests.post
 # the fallback would return audio and _a2/_a3 would not be None — the
 # Edge-fallback behaviour itself is tested separately below.
 _orig_edge_speak = G._edge_speak
-G._edge_speak = lambda text, voice, timeout=60: (
+G._edge_speak = lambda text, voice, timeout=60, rate=None, pitch=None: (
     None, "edge-tts: disabled in test")
 G.requests.post = _fake_tts_all429
 _a2, _r2 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
-check("generate_speech reason lists all models on 429",
-      _a2 is None and _r2.count("429") == 3
-      and all(m in _r2 for m in G.TTS_MODELS))
+check("generate_speech reason lists all models on 429 (2 tries each)",
+      _a2 is None and _r2.count("429") == 6
+      and all(m in _r2 for m in G.TTS_MODELS)
+      and all(f"{m}#1" in _r2 and f"{m}#2" in _r2
+              for m in G.TTS_MODELS))
 
 
 def _fake_tts_mixed(url, json=None, timeout=None):
@@ -4231,14 +4422,14 @@ G.requests.post = _fake_tts_mixed
 _a3, _r3 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
 check("generate_speech reason distinguishes 404 from 429",
-      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 1)
+      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 2)
 G._edge_speak = _orig_edge_speak
 
 
-# 429 on the first (documented) model switches IMMEDIATELY to the
-# next documented model — never retries the same model, never fails
-# the turn after one model's 429. Live: 3.8-flash-tts 429'd, but the
-# turn must still succeed on 3.1/2.5 when they are healthy.
+# 429 on the first (documented) model retries ONCE on that model,
+# then switches to the next documented model — never fails the turn
+# after one model's 429. Live: 3.8-flash-tts 429'd, but the turn must
+# still succeed on 3.1/2.5 when they are healthy.
 def _fake_tts_429_first(url, json=None, timeout=None):
     model = url.split("/models/")[1].split(":")[0]
     if model == "gemini-3.1-flash-tts-preview":
@@ -4255,8 +4446,32 @@ def _b64(s):
 G.requests.post = _fake_tts_429_first
 _a4, _m4 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
-check("429 on first TTS model switches immediately to next model",
+check("429 on first TTS model retries once, then next model speaks",
       _a4 == b"ok-audio" and _m4 == "gemini-2.5-flash-preview-tts")
+G.requests.post = _orig_tts_post2
+
+
+# Transient 429 on the FIRST attempt recovers on the retry (same
+# model, same call) — the retry exists for exactly this case.
+_transient_calls = []
+
+
+def _fake_tts_transient(url, json=None, timeout=None):
+    _transient_calls.append(url.split("/models/")[1].split(":")[0])
+    if len(_transient_calls) == 1:
+        return FakeResp(429, {})
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"inlineData": {"data": _b64("ok-audio")}}]}}]})
+
+
+G.requests.post = _fake_tts_transient
+_transient_calls.clear()
+_a5, _m5 = G.generate_speech("hi", "Aoede", agent_key="research",
+                             timeout=25)
+check("transient 429 recovers on the same-model retry",
+      _a5 == b"ok-audio" and _m5 == "gemini-3.1-flash-tts-preview"
+      and _transient_calls == ["gemini-3.1-flash-tts-preview",
+                               "gemini-3.1-flash-tts-preview"])
 G.requests.post = _orig_tts_post2
 
 
@@ -4307,29 +4522,51 @@ check("edge-tts package is real (not shadowed by our module)",
       _edge_pkg is not _edge_mod
       and hasattr(_edge_pkg, "Communicate"))
 
-check("edge_voice_for covers all six agents",
+check("edge_voice_for covers all six agents (all Bengali)",
       all(_edge_mod.edge_voice_for(k).endswith("Neural")
           for k in ("research", "script", "voice", "visual",
                     "editor", "dm"))
+      and all(_edge_mod.edge_voice_for(k).startswith("bn-")
+              for k in ("research", "script", "voice", "visual",
+                       "editor", "dm"))
+      # Four distinct Bengali voices (Tanishaa/Nabanita shared with
+      # pitch+rate variations) — never a Marathi/Hindi/English voice.
       and len({_edge_mod.edge_voice_for(k) for k in
                ("research", "script", "voice", "visual", "editor",
-                "dm")}) == 6)
+                "dm")}) == 4)
 check("edge_voice_for maps Gemini voice names + unknown default",
-      _edge_mod.edge_voice_for(None, "Kore") == "en-IN-NeerjaNeural"
-      and _edge_mod.edge_voice_for(None, "Zephyr") == "mr-IN-AarohiNeural"
-      and _edge_mod.edge_voice_for(None, "Sulafat") == "bn-IN-TanishaaNeural"
+      _edge_mod.edge_voice_for(None, "Kore") == "bn-IN-TanishaaNeural"
+      and _edge_mod.edge_voice_for(None, "Zephyr") == "bn-BD-NabanitaNeural"
+      and _edge_mod.edge_voice_for(None, "Sulafat") == "bn-IN-BashkarNeural"
       and _edge_mod.edge_voice_for("nobody") == _edge_mod.EDGE_VOICE_DEFAULT
       and _edge_mod.edge_voice_for() == _edge_mod.EDGE_VOICE_DEFAULT)
+check("NO non-Bengali Edge voice can be selected (regression: "
+      "mr-IN-AarohiNeural made Bengali incomprehensible live)",
+      all(v.startswith("bn-")
+          for v in _edge_mod.EDGE_VOICE_BY_AGENT.values())
+      and all(spec[0].startswith("bn-")
+              for spec in _edge_mod.EDGE_VOICE_SPEC_BY_AGENT.values()))
+check("shared Bengali voices differ by pitch/rate per agent",
+      _edge_mod.edge_voice_spec_for("editor")[0]
+      == _edge_mod.edge_voice_spec_for("research")[0]
+      and _edge_mod.edge_voice_spec_for("editor")[1:] != \
+      _edge_mod.edge_voice_spec_for("research")[1:]
+      and _edge_mod.edge_voice_spec_for("dm")[0]
+      == _edge_mod.edge_voice_spec_for("script")[0]
+      and _edge_mod.edge_voice_spec_for("dm")[1:] != \
+      _edge_mod.edge_voice_spec_for("script")[1:])
 
 _edge_seen = {}
 
 
-def _fake_edge_ok(text, voice, timeout=60):
+def _fake_edge_ok(text, voice, timeout=60, rate=None, pitch=None):
     _edge_seen["voice"] = voice
+    _edge_seen["rate"] = rate
+    _edge_seen["pitch"] = pitch
     return b"EDGE-MP3", f"edge-tts:{voice}"
 
 
-def _fake_edge_fail(text, voice, timeout=60):
+def _fake_edge_fail(text, voice, timeout=60, rate=None, pitch=None):
     _edge_seen["voice"] = voice
     return None, f"edge-tts:{voice}: boom"
 
@@ -4340,14 +4577,21 @@ G._edge_speak = _fake_edge_ok
 _ae, _me = G.generate_speech("hi", "Aoede", agent_key="script",
                               timeout=25)
 check("Edge fallback speaks when all Gemini TTS models 429",
-      _ae == b"EDGE-MP3" and _me == "edge-tts:hi-IN-SwaraNeural")
-check("Edge fallback uses the CALLED agent's Edge voice",
-      _edge_seen.get("voice") == "hi-IN-SwaraNeural")
+      _ae == b"EDGE-MP3" and _me == "edge-tts:bn-BD-NabanitaNeural")
+check("Edge fallback uses the CALLED agent's Bengali Edge voice",
+      _edge_seen.get("voice") == "bn-BD-NabanitaNeural")
+_ae2, _me2 = G.generate_speech("hi", "Zephyr", agent_key="dm",
+                               timeout=25)
+check("Edge fallback for DM uses a Bengali voice (never mr-IN)",
+      _me2 == "edge-tts:bn-BD-NabanitaNeural"
+      and _edge_seen.get("voice") == "bn-BD-NabanitaNeural"
+      and _edge_seen.get("rate") == "-5%"
+      and _edge_seen.get("pitch") == "-4Hz")
 G._edge_speak = _fake_edge_fail
 _af, _rf = G.generate_speech("hi", "Aoede", agent_key="script",
                               timeout=25)
 check("Edge fallback failure still lists every attempt",
-      _af is None and _rf.count("429") == 3
+      _af is None and _rf.count("429") == 6
       and "edge-tts" in _rf
       and all(m in _rf for m in G.TTS_MODELS))
 G._edge_speak = _orig_edge2
