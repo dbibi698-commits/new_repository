@@ -58,6 +58,36 @@ IMAGE_MODEL = "gemini-2.0-flash-preview-image-generation"
 # gemini-3.8-flash-tts is NOT in any Google documentation; it stays last
 # in case it exists. (The old order tried the unverified model first on
 # every TTS call, so every greeting/ack/reply wasted a failed request.)
+
+# --- TTS 429 cooldowns (Round 6) -------------------------------------
+# Gemini free-tier TTS is TINY: 3 requests/minute and 10 requests/day
+# per model, PER PROJECT. A 429 therefore cools that model down: the
+# next generate_speech skips cooled-down models WITHOUT an HTTP call,
+# so the bot stops burning its tiny budget on retries and the few
+# requests the day allows go to REAL user turns. The 429 detail
+# (rate-limit vs daily-quota + Retry-After) is recorded per model for
+# /health — that is what tells daily-quota (needs new projects/keys)
+# apart from a per-minute burst (backoff fixes it).
+#
+# The cooldowns are keyed by (agent_key, model) — one entry per
+# (project, model). The six agents live in SIX SEPARATE Google Cloud
+# projects (user decision 2026-12-05: "Alag project banao, permanent
+# fix"), so one agent's project exhausting its daily quota must NOT
+# cool the model down for the other five agents. A key of None means
+# the shared key (Aigent / no per-agent key).
+_TTS_COOLDOWN_UNTIL = {}  # (agent_key or "shared", model) -> epoch
+_TTS_LAST_429 = {}  # (agent_key or "shared", model) ->
+                    #   {"at": epoch, "retry_after": float|None,
+                    #   "kind": "rate-limit"|"daily-quota"|"unknown",
+                    #   "detail": str}
+_TTS_COOLDOWN_DEFAULT_SECONDS = 60.0
+_TTS_COOLDOWN_MAX_SECONDS = 300.0
+_TTS_DAILY_QUOTA_COOLDOWN_SECONDS = 3600.0
+
+
+def _cool_key(agent_key):
+    """The cooldown namespace for an agent key (None -> "shared")."""
+    return agent_key or "shared"
 TIMEOUT = 60
 AUDIO_TIMEOUT = 90
 
@@ -260,6 +290,133 @@ def _parse_voice_json(text):
     return transcript, agent_name
 
 
+def _parse_429_retry(resp):
+    """(retry_after_seconds, kind, detail) from a 429 response.
+
+    Retry-After header first, then error.details RetryInfo retryDelay
+    ("60s"), then the error message. kind: "daily-quota" when the
+    message says per-day/daily, "rate-limit" for per-minute, else
+    "unknown". Never raises; defaults to 60s / unknown.
+    """
+    retry_after = None
+    kind = "unknown"
+    detail = ""
+    try:
+        headers = getattr(resp, "headers", None) or {}
+        ra = headers.get("Retry-After") or headers.get("retry-after")
+        if ra is not None:
+            try:
+                retry_after = float(ra)
+            except (TypeError, ValueError):
+                retry_after = None
+    except Exception:
+        pass
+    try:
+        body = resp.json() if callable(getattr(resp, "json", None)) else {}
+        err = (body or {}).get("error", {}) or {}
+        msg = str(err.get("message", "") or "")
+        detail = msg[:200]
+        low = msg.lower()
+        if any(s in low for s in ("per day", "per-day", "daily", "rpd",
+                                  "requests per day")):
+            kind = "daily-quota"
+        elif any(s in low for s in ("per minute", "per-minute", "rpm",
+                                    "rate limit", "rate_limit")):
+            kind = "rate-limit"
+        if retry_after is None:
+            for d in err.get("details", []) or []:
+                if isinstance(d, dict) and "retryDelay" in d:
+                    raw = str(d.get("retryDelay", ""))
+                    m = re.match(r"^\s*([\d.]+)\s*s?\s*$", raw)
+                    if m:
+                        retry_after = float(m.group(1))
+                        break
+    except Exception:
+        pass
+    if retry_after is None or retry_after <= 0:
+        retry_after = _TTS_COOLDOWN_DEFAULT_SECONDS
+    return retry_after, kind, detail
+
+
+def _note_tts_429(model, resp, agent_key=None):
+    """Record a 429 and cool the model down (this key's project)."""
+    retry_after, kind, detail = _parse_429_retry(resp)
+    now = time.time()
+    if kind == "daily-quota":
+        wait = max(retry_after, _TTS_DAILY_QUOTA_COOLDOWN_SECONDS)
+    else:
+        wait = min(max(retry_after, 1.0), _TTS_COOLDOWN_MAX_SECONDS)
+    _key = (_cool_key(agent_key), model)
+    _TTS_COOLDOWN_UNTIL[_key] = now + wait
+    _TTS_LAST_429[_key] = {"at": now, "retry_after": retry_after,
+                           "kind": kind, "detail": detail}
+    return wait
+
+
+def _tts_model_cooling_down(model, agent_key=None):
+    return time.time() < _TTS_COOLDOWN_UNTIL.get(
+        (_cool_key(agent_key), model), 0)
+
+
+def tts_all_cooling_down(agent_key=None):
+    """True when every Gemini TTS model is cooling down for this key."""
+    return bool(TTS_MODELS) and all(
+        _tts_model_cooling_down(m, agent_key) for m in TTS_MODELS)
+
+
+def get_tts_status(agent_key=None):
+    """Per-model 429/cooldown truth for /health. Never raises.
+
+    agent_key: one agent's own status (its own project's quota).
+    None: the aggregate across every key seen so far — worst kind,
+    longest remaining cooldown per model — the summary /health shows
+    for the Aigent manager.
+    """
+    now = time.time()
+    keys = [agent_key] if agent_key is not None else sorted(
+        {k for (k, _m) in _TTS_COOLDOWN_UNTIL} |
+        {k for (k, _m) in _TTS_LAST_429} | {"shared"})
+    models = {}
+    for model in TTS_MODELS:
+        cooling = False
+        remaining = 0.0
+        last = {}
+        for key in keys:
+            until = _TTS_COOLDOWN_UNTIL.get((key, model), 0)
+            if now < until:
+                cooling = True
+                remaining = max(remaining, until - now)
+            entry = _TTS_LAST_429.get((key, model)) or {}
+            if entry and (not last or entry.get("at", 0)
+                          > last.get("at", 0)):
+                last = entry
+        models[model] = {
+            "cooling_down": cooling,
+            "cooldown_remaining_seconds": max(0.0, round(remaining, 1)),
+            "last_429_at": last.get("at"),
+            "last_429_kind": last.get("kind"),
+            "last_retry_after_seconds": last.get("retry_after"),
+        }
+    kinds = {m["last_429_kind"] for m in models.values()
+             if m["last_429_kind"]}
+    if kinds == {"daily-quota"} and any(
+            m["cooling_down"] for m in models.values()):
+        state = "daily-quota-exhausted"
+    elif any(m["cooling_down"] for m in models.values()):
+        state = "rate-limited"
+    else:
+        state = "ok"
+    return {"models": models, "quota_state": state,
+            "all_cooling_down": all(
+                m["cooling_down"] for m in models.values())}
+
+
+def reset_tts_cooldowns():
+    """Clear all TTS cooldown/429 state (tests; never used live)."""
+    _TTS_COOLDOWN_UNTIL.clear()
+    _TTS_LAST_429.clear()
+
+
 def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
     """Text -> spoken audio bytes (MP3). Returns (bytes, model_used) or (None, error).
 
@@ -281,44 +438,69 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
     # showed only "gemini-3.8-flash-tts: HTTP 429" and nobody could tell
     # whether the first two models 404'd (unavailable) or also 429'd
     # (quota) — that distinction decides the fix.
-    # Each model is tried TWICE before moving on (retry once): a single
-    # transient failure must not kill the agent's own Gemini voice.
-    # A 429 is retried once too — the quota window may just have
-    # reopened, and the retry costs one fast round-trip. After all
-    # retries the chain continues with Jarvis's own remaining voice
-    # sources below — NEVER Edge (removed 2026-12-05, strict rule).
+    # ROUND 6 — one attempt per model per call, and a 429 is NEVER
+    # retried immediately: the quota window (60s per minute, 10/day)
+    # has not reopened a second later, so the old #2 retry only
+    # burned the tiny daily budget faster. The recovery path for a
+    # 429 is the NEXT model now, and this model again on a LATER call
+    # after its cooldown expires. Non-429 transient errors (network /
+    # 5xx) still get one immediate retry — those are not quota.
+    # A cooled-down model is skipped WITHOUT an HTTP call (see above).
     attempts = []
     for model in TTS_MODELS:
-        for attempt_no in (1, 2):
+        if _tts_model_cooling_down(model, agent_key):
+            remaining = _TTS_COOLDOWN_UNTIL[
+                (_cool_key(agent_key), model)] - time.time()
+            attempts.append(
+                f"{model}: cooling down "
+                f"({max(0, int(remaining))}s left)")
+            continue
+        tried = 0
+        while tried < 2:
+            tried += 1
             try:
                 resp = _post(model, body, agent_key=agent_key,
                              timeout=timeout)
             except requests.RequestException as exc:
-                attempts.append(f"{model}#{attempt_no}: {exc}")
+                attempts.append(f"{model}#{tried}: {exc}")
                 continue
             if resp.status_code in (404, 400):
                 attempts.append(
-                    f"{model}#{attempt_no}: HTTP {resp.status_code}")
+                    f"{model}#{tried}: HTTP {resp.status_code}")
                 break  # retired/bad model — retrying cannot help
+            if resp.status_code == 429:
+                wait = _note_tts_429(model, resp, agent_key)
+                attempts.append(
+                    f"{model}#{tried}: HTTP 429 "
+                    f"({_TTS_LAST_429[(_cool_key(agent_key), model)]['kind']}; "
+                    f"retry in {int(wait)}s)")
+                break  # quota: never retry now — next model, and this
+                       # one again only after its cooldown expires
             if resp.status_code != 200:
                 attempts.append(
-                    f"{model}#{attempt_no}: HTTP {resp.status_code}")
-                continue
+                    f"{model}#{tried}: HTTP {resp.status_code}")
+                continue  # 5xx: one retry
             try:
                 parts = resp.json()["candidates"][0]["content"]["parts"]
                 for part in parts:
                     data = part.get("inlineData", {}).get("data")
                     if data:
+                        # Success clears this key's cooldown for
+                        # this model.
+                        _TTS_COOLDOWN_UNTIL.pop(
+                            (_cool_key(agent_key), model), None)
                         return base64.b64decode(data), model
-                attempts.append(f"{model}#{attempt_no}: 200 but no audio")
+                attempts.append(f"{model}#{tried}: 200 but no audio")
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 attempts.append(
-                    f"{model}#{attempt_no}: bad response ({exc})")
+                    f"{model}#{tried}: bad response ({exc})")
                 continue
             break  # 200 without audio — retrying the same model is futile
     # All three Gemini models failed — usually HTTP 429: the free-tier
-    # TTS quota is per-PROJECT, and all six per-agent keys live in one
-    # project, so they exhaust together. The chain continues in
+    # TTS quota is per-PROJECT (3/min, 10/day per model), and each
+    # agent's key is its own project now (six separate projects, user
+    # decision 2026-12-05), so a 429 here means THIS agent's project
+    # is out — the other agents are unaffected. The chain continues in
     # Jarvis's own order (Round 4, Edge removed Round 5):
     #   (2) ElevenLabs — Jarvis's premium voice, OPTIONAL: only when
     #       its env key + a voice id are set. Unconfigured means one

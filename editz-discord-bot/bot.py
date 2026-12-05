@@ -538,6 +538,13 @@ async def on_ready():
     set_health_status(agent_keys_set=count_agent_keys_set())
     await bot.change_presence(activity=discord.Game(
         name="6 agents • naam dhore dako 🎙️"))
+    # Aigent's own id belongs in the bot-user set too: the sink's
+    # human/bot split uses it as a second opinion (a known bot id is
+    # always a bot, even when the resolved user object lacks the flag).
+    try:
+        voice_chat.register_bot_user("aigent", bot.user.id)
+    except Exception as exc:
+        print(f"[ready] aigent bot-user register failed: {exc}")
     # Join General voice and stay there. Voice must never break startup
     # or text replies, so this is fully guarded.
     try:
@@ -606,11 +613,19 @@ async def on_message(message):
         return
 
     # Calling the BOT itself by name ("Aigent") with no agent name ->
-    # same rule as voice: never stay silent. Greet + show the team.
+    # same rule as voice (Round 5): never stay silent, and answer
+    # conversationally in the user's own language ("Hello boss, ki
+    # holo, bolo boss" — their spec), not just the picker prompt.
+    # ROUND 6: the text path gets the same conversational greeting the
+    # voice path got. Aigent answers it, deterministically — agent
+    # bots have no on_message, so there is no first-claimer-wins
+    # text path. (The live 2026-12-05 "Visual answered Aigent,
+    # hello" was the VOICE turn's text fallback for the spoken
+    # "Visual agent, tumi ki acho ekhane?" — not a text-routing bug.)
     if agent is None and voice_chat.addresses_bot(text):
         await message.channel.send(
-            f"👋 Hey {message.author.mention}! Ami **Aigent** — kon "
-            f"agent-ke chao?\n" + agents_list_text())
+            f"👋 {voice_chat._greeting_reply(text)}\n"
+            + agents_list_text())
 
     # @-mention the bot with no agent name -> show the team list.
     if bot.user in message.mentions and agent is None:

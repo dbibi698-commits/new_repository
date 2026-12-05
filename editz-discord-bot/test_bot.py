@@ -1627,7 +1627,13 @@ check("force_relisten bumps the re-attach counter",
       and _rel_mgr2._counters["sink_reattaches"] == 1)
 
 # Repeated silent-speaking escalates to a full reconnect.
+# ROUND 6: clear the hub-heard state first — earlier _process_turn
+# tests in this file heard user 999 in guild 111 (simulated turns),
+# and the gate must only skip the reconnect when the hub heard THIS
+# user in THIS scenario (here: nobody heard them at all).
 _esc_mgr = VC.VoiceChat(_fbot)
+VC._RECENT_TURNS.clear()
+VC._TURNS_HEARD.clear()
 _esc_mgr._vcs[111] = _FakeVC2(_ch)
 _esc_ensure = _mock_ensure(_esc_mgr)
 _mock_post(_esc_mgr)
@@ -1995,6 +2001,8 @@ check("manager status() disconnected branch carries the new dave keys",
 
 # TTS: generate_speech reports the real failure reason (model +
 # status) instead of the generic line, and honours a timeout cap.
+# ROUND 6: ONE attempt per model per call on 429 (no same-model
+# retry — the quota window has not reopened).
 _tts_urls = []
 _tts_timeouts = []
 
@@ -2006,15 +2014,16 @@ def _fake_tts_post(url, json=None, timeout=None):
 
 
 _orig_tts_post = G.requests.post
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_post
 _tts_audio, _tts_reason = G.generate_speech("hi", "Aoede",
                                             agent_key="research",
                                             timeout=25)
 check("generate_speech reports the real failure reason per model",
       _tts_audio is None and "429" in _tts_reason
-      and len(_tts_urls) == 2 * len(G.TTS_MODELS)
+      and len(_tts_urls) == len(G.TTS_MODELS)
       and all(sum(1 for u in _tts_urls
-                  if f"/{m}:generateContent" in u) == 2
+                  if f"/{m}:generateContent" in u) == 1
               for m in G.TTS_MODELS)
       and all(t == 25 for t in _tts_timeouts))
 
@@ -2022,6 +2031,7 @@ check("generate_speech reports the real failure reason per model",
 # warm-up passes the short cap (best-effort: a slow endpoint must
 # not stall the warm-up for minutes).
 _tts_mgr = VC.VoiceChat(_fbot)
+G.reset_tts_cooldowns()
 _tts_mgr._tts_sync("hi", "Aoede", agent_key="research", timeout=25)
 check("_tts_sync surfaces the TTS failure reason in last_voice_error",
       _tts_mgr._counters["tts_failed"] == 1
@@ -2334,13 +2344,17 @@ check("decrypt failure for a bot does NOT flag no-decryptor-human",
 # Silent-speaking with the no-decryptor-human flag escalates to a
 # FULL reconnect on the FIRST occurrence (a re-attach cannot help
 # someone who is not in the DAVE group at all).
+# ROUND 6: clear the hub-heard state first (see the escalation test
+# above) and accept the notify kwarg the escalation now passes.
 _esc2_mgr = VC.VoiceChat(_fbot)
+VC._RECENT_TURNS.clear()
+VC._TURNS_HEARD.clear()
 _esc2_mgr._vcs[111] = _fvc
 _esc2_mgr._no_decryptor_human[111] = _time.time()
 _reconnect_calls = []
 
 
-async def _fake_reconnect2(guild, reason):
+async def _fake_reconnect2(guild, reason, notify=False):
     _reconnect_calls.append(reason)
     return True
 
@@ -3832,7 +3846,10 @@ _exp_fields = {"token_present", "bot_online", "voice_connected",
                "replies_spoken", "acks_spoken", "human_frames_received",
                "last_turn",
                "dave_session_ready", "dave_epoch", "dave_session_status",
-               "last_error", "guilds"}
+               "last_error", "guilds",
+               # ROUND 6 — per-agent TTS + reconnect truth.
+               "tts_ok", "tts_failed", "full_reconnects",
+               "last_reconnect_reason"}
 check("aggregate_agent_status shape for missing managers",
       set(_agg) == {"research", "script", "voice", "visual", "editor", "dm"}
       and all(set(v) == _exp_fields for v in _agg.values())
@@ -3845,6 +3862,9 @@ check("aggregate_agent_status shape for missing managers",
               and v["replies_spoken"] == 0 and v["acks_spoken"] == 0
               and v["human_frames_received"] == 0 and v["last_turn"] == {}
               and v["guilds"] == []
+              and v["tts_ok"] == 0 and v["tts_failed"] == 0
+              and v["full_reconnects"] == 0
+              and v["last_reconnect_reason"] == ""
               for v in _agg.values()))
 check("keepalive accepts the agents aggregate key",
       "agents" in _KA._status)
@@ -4426,14 +4446,15 @@ _orig_tts_post2 = G.requests.post
 # ROUND 5 (Edge removed): no Edge stub anymore — with all Gemini
 # models 429, generate_speech returns (None, reason) listing only
 # Jarvis voice sources. The reason must never name an Edge voice.
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_all429
 _a2, _r2 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
-check("generate_speech reason lists all models on 429 (2 tries each)",
-      _a2 is None and _r2.count("429") == 6
+check("generate_speech reason lists all models on 429 (1 try each)",
+      _a2 is None and _r2.count("429") == 3
       and all(m in _r2 for m in G.TTS_MODELS)
-      and all(f"{m}#1" in _r2 and f"{m}#2" in _r2
-              for m in G.TTS_MODELS)
+      and all(f"{m}#1" in _r2 for m in G.TTS_MODELS)
+      and "retry in" in _r2
       and "edge" not in _r2.lower()
       and not any(v in _r2 for v in ("Tanishaa", "Bashkar",
                                      "Nabanita", "Pradeep", "Aarohi")))
@@ -4447,18 +4468,20 @@ def _fake_tts_mixed(url, json=None, timeout=None):
     return FakeResp(429, {})
 
 
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_mixed
 _a3, _r3 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
 check("generate_speech reason distinguishes 404 from 429",
-      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 2
+      _a3 is None and _r3.count("404") == 2 and _r3.count("429") == 1
       and "edge" not in _r3.lower())
 
 
-# 429 on the first (documented) model retries ONCE on that model,
-# then switches to the next documented model — never fails the turn
-# after one model's 429. Live: 3.8-flash-tts 429'd, but the turn must
-# still succeed on 3.1/2.5 when they are healthy.
+# 429 on the first (documented) model falls through to the next
+# documented model — never fails the turn after one model's 429.
+# Live: 3.8-flash-tts 429'd, but the turn must still succeed on
+# 3.1/2.5 when they are healthy. ROUND 6: the fall-through is
+# immediate (one attempt per model on 429 — no same-model retry).
 def _fake_tts_429_first(url, json=None, timeout=None):
     model = url.split("/models/")[1].split(":")[0]
     if model == "gemini-3.1-flash-tts-preview":
@@ -4472,16 +4495,20 @@ def _b64(s):
     return _b64mod.b64encode(s.encode()).decode()
 
 
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_429_first
 _a4, _m4 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
-check("429 on first TTS model retries once, then next model speaks",
+check("429 on first TTS model falls through, next model speaks",
       _a4 == b"ok-audio" and _m4 == "gemini-2.5-flash-preview-tts")
 G.requests.post = _orig_tts_post2
 
 
-# Transient 429 on the FIRST attempt recovers on the retry (same
-# model, same call) — the retry exists for exactly this case.
+# Transient 429 on the FIRST attempt falls through to the next model
+# (same call) — ROUND 6 removed the same-model retry: retrying a 429
+# a second later cannot help (the quota window is 60s), it only
+# burns the tiny daily budget. The turn still succeeds, in the
+# agent's own voice (the voice is a parameter, not model-specific).
 _transient_calls = []
 
 
@@ -4493,14 +4520,15 @@ def _fake_tts_transient(url, json=None, timeout=None):
         {"inlineData": {"data": _b64("ok-audio")}}]}}]})
 
 
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_transient
 _transient_calls.clear()
 _a5, _m5 = G.generate_speech("hi", "Aoede", agent_key="research",
                              timeout=25)
-check("transient 429 recovers on the same-model retry",
-      _a5 == b"ok-audio" and _m5 == "gemini-3.1-flash-tts-preview"
+check("transient 429 falls through to next model (no same-model retry)",
+      _a5 == b"ok-audio" and _m5 == "gemini-2.5-flash-preview-tts"
       and _transient_calls == ["gemini-3.1-flash-tts-preview",
-                               "gemini-3.1-flash-tts-preview"])
+                               "gemini-2.5-flash-preview-tts"])
 G.requests.post = _orig_tts_post2
 
 
@@ -4520,6 +4548,7 @@ def _fake_tts_keycheck(url, json=None, timeout=None):
 os.environ["GEMINI_API_KEY_RESEARCH"] = "key-research-test"
 os.environ["GEMINI_API_KEY_SCRIPT"] = "key-script-test"
 os.environ["GEMINI_API_KEY"] = "key-shared-test"
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_keycheck
 G.generate_speech("hi", "Kore", agent_key="research", timeout=25)
 G.generate_speech("hi", "Aoede", agent_key="script", timeout=25)
@@ -4553,7 +4582,7 @@ check("all-Gemini-429 with no Jarvis voice left returns NO audio",
       and not any(v in _me for v in ("Tanishaa", "Bashkar",
                                      "Nabanita", "Pradeep", "Aarohi",
                                      "Swara", "Sonia"))
-      and _me.count("429") == 6)
+      and _me.count("429") == 3)
 check("all-429 reason still names the Jarvis chain that was tried",
       all(m in _me for m in G.TTS_MODELS)
       and "elevenlabs" in _me.lower()
@@ -4773,8 +4802,12 @@ DT.shutil.which = _orig_which
 
 # Full chain on all-429: every stage listed, in order, own key used.
 # ROUND 5: the chain is Gemini -> ElevenLabs -> device (Edge REMOVED).
+# ROUND 6: reset first — the all-429 test above cooled every model
+# for "script"; without the reset the chain would skip Gemini with
+# zero HTTP calls and the count below would be 0, not 3.
 _orig_el_speak = G._elevenlabs_speak
 _orig_dev_speak = G._device_tts_speak
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_all429
 G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
     None, "elevenlabs: not configured (no key)")
@@ -4784,7 +4817,7 @@ _a6, _r6 = G.generate_speech("hi", "Aoede", agent_key="script",
                              timeout=25)
 check("429 chain lists every stage in order (Gemini -> ElevenLabs "
       "-> device, no Edge)",
-      _a6 is None and _r6.count("429") == 6
+      _a6 is None and _r6.count("429") == 3
       and _r6.index("gemini-3.1-flash-tts-preview")
       < _r6.index("elevenlabs: not configured")
       < _r6.index("device-tts")
@@ -4825,6 +4858,7 @@ def _fake_tts_all429_keys(url, json=None, timeout=None):
 
 os.environ["GEMINI_API_KEY_SCRIPT"] = "key-script-test"
 os.environ["GEMINI_API_KEY"] = "key-shared-test"
+G.reset_tts_cooldowns()
 G.requests.post = _fake_tts_all429_keys
 G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
     None, "elevenlabs: not configured (no key)")
@@ -4832,7 +4866,7 @@ G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
     None, "device-tts: no local engine on this host")
 G.generate_speech("hi", "Aoede", agent_key="script", timeout=25)
 check("chain uses the agent's OWN Gemini key on every model",
-      len(_tts_key_urls2) == 6
+      len(_tts_key_urls2) == 3
       and all(u.endswith("key=key-script-test")
               for u in _tts_key_urls2))
 G.requests.post = _orig_tts_post2
@@ -5096,6 +5130,319 @@ _d_session_r5._fail = False
 _d_out_r5 = _d_dec_r5.decrypt_rtp(_FakeRTPPacket(1234))
 check("dave: a successful decrypt CLEARS dave_last_error (Round 5)",
       _d_out_r5 == b"OPUS-FRAME" and _d_dec_r5.last_error == "")
+
+
+print("== round6 tts outage ==")
+
+# The Round 4 section above pops every Gemini key; the TTS tests
+# below need one (a dummy — requests.post is faked throughout).
+os.environ["GEMINI_API_KEY"] = "key-shared-test"
+
+
+# --- 429 RetryInfo parsing + per-model cooldowns -----------------
+class _FakeResp429:
+    """A 429 with headers + an error body (FakeResp has no headers)."""
+    def __init__(self, status, payload, headers=None):
+        self.status_code = status
+        self._payload = payload
+        self.headers = headers or {}
+
+    def json(self):
+        return self._payload
+
+
+_G6_calls = []
+
+
+def _fake_429_daily(url, json=None, timeout=None):
+    _G6_calls.append(url.split("/models/")[1].split(":")[0])
+    return _FakeResp429(429, {"error": {
+        "message": "Quota exceeded for metric "
+        "generativelanguage.googleapis.com/"
+        "generate_content_free_tier_requests, limit: 10, model: "
+        "gemini-3.1-flash-tts-preview ... per day limit exceeded "
+        "on Free Tier",
+        "details": [{"retryDelay": "120s"}]}},
+        headers={"Retry-After": "120"})
+
+
+# Live 2026-12-05: all three models 429, tts_failed 11 -> 18 with
+# only ONE human turn — the bot kept hammering a dead quota. The
+# first call must try each model ONCE, then stop calling and record
+# that it is a DAILY quota (not a transient burst).
+G.reset_tts_cooldowns()
+_orig_post6 = G.requests.post
+G.requests.post = _fake_429_daily
+_G6_calls.clear()
+_a6, _r6 = G.generate_speech("hi", "Aoede", agent_key="research",
+                             timeout=25)
+_st6 = G.get_tts_status()
+check("429 daily-quota: one try per model, quota_state daily",
+      _a6 is None and _G6_calls == list(G.TTS_MODELS)
+      and _st6["quota_state"] == "daily-quota-exhausted"
+      and all(_st6["models"][m]["last_429_kind"] == "daily-quota"
+              for m in G.TTS_MODELS)
+      and all(_st6["models"][m]["cooldown_remaining_seconds"] > 3000
+              for m in G.TTS_MODELS)
+      and "retry in" in _r6)
+
+# A cooled-down model is skipped WITHOUT an HTTP call (the budget
+# is not burned further) and the reason says so.
+_G6_calls.clear()
+_a6b, _r6b = G.generate_speech("hi", "Aoede", agent_key="research",
+                              timeout=25)
+check("cooled-down models skipped with zero HTTP calls",
+      _a6b is None and _G6_calls == []
+      and "cooling down" in _r6b
+      and G.tts_all_cooling_down("research") is True)
+
+
+def _fake_429_ratelimit(url, json=None, timeout=None):
+    return _FakeResp429(429, {"error": {
+        "message": "Quota exceeded for quota metric 'Generate "
+        "Content API requests per minute' ... please retry in 30s",
+        "details": []}}, headers={"Retry-After": "30"})
+
+
+G.reset_tts_cooldowns()
+G.requests.post = _fake_429_ratelimit
+_a6c, _r6c = G.generate_speech("hi", "Aoede", agent_key="research",
+                              timeout=25)
+_st6c = G.get_tts_status()
+check("429 rate-limit: Retry-After honored, kind recorded",
+      _a6c is None and _st6c["quota_state"] == "rate-limited"
+      and all(_st6c["models"][m]["last_429_kind"] == "rate-limit"
+              for m in G.TTS_MODELS)
+      and all(25 <= _st6c["models"][m]["cooldown_remaining_seconds"] <= 35
+              for m in G.TTS_MODELS))
+
+# A success clears that model's cooldown (quota recovered).
+for _m in G.TTS_MODELS:
+    G._TTS_COOLDOWN_UNTIL[("research", _m)] = 0.0
+G.requests.post = fake_tts
+_a6d, _m6d = G.generate_speech("hi", "Aoede", agent_key="research",
+                              timeout=25)
+_st6d = G.get_tts_status()
+check("success clears the model cooldown",
+      _a6d == b"fake-audio"
+      and _m6d == "gemini-3.1-flash-tts-preview"
+      and _st6d["models"]["gemini-3.1-flash-tts-preview"]["cooling_down"]
+      is False
+      and _st6d["quota_state"] == "ok")
+G.reset_tts_cooldowns()
+
+# Non-429 transient (500) still retries ONCE on the same model.
+_G6_500 = []
+
+
+def _fake_500_once(url, json=None, timeout=None):
+    _G6_500.append(url.split("/models/")[1].split(":")[0])
+    if len(_G6_500) == 1:
+        return FakeResp(500, {})
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"inlineData": {"data": _b64("ok-audio")}}]}}]})
+
+
+G.requests.post = _fake_500_once
+_G6_500.clear()
+_a6e, _m6e = G.generate_speech("hi", "Aoede", agent_key="research",
+                              timeout=25)
+check("non-429 500 retried once on the same model",
+      _a6e == b"ok-audio" and _m6e == "gemini-3.1-flash-tts-preview"
+      and _G6_500 == ["gemini-3.1-flash-tts-preview"] * 2)
+G.requests.post = _orig_post6
+
+
+# Per-key isolation (separate projects): a 429 on one agent's key
+# cools the model ONLY for that agent — another agent still tries
+# (its own project still has quota). This is the whole point of the
+# separate-projects decision: one agent's daily quota must not
+# silence the other five.
+def _fake_429_research_only(url, json=None, timeout=None):
+    return _FakeResp429(429, {"error": {
+        "message": "Quota exceeded ... per day limit exceeded "
+        "on Free Tier"}})
+
+
+G.reset_tts_cooldowns()
+G.requests.post = _fake_429_research_only
+_a6x, _r6x = G.generate_speech("hi", "Aoede", agent_key="research",
+                               timeout=25)
+check("429 cools the model only for that agent's key",
+      _a6x is None
+      and G.get_tts_status("research")["quota_state"] ==
+      "daily-quota-exhausted"
+      and G.get_tts_status("script")["quota_state"] == "ok")
+_G6_iso = []
+
+
+def _fake_iso_ok(url, json=None, timeout=None):
+    _G6_iso.append(url.split("/models/")[1].split(":")[0])
+    return FakeResp(200, {"candidates": [{"content": {"parts": [
+        {"inlineData": {"data": _b64("ok-audio")}}]}}]})
+
+
+G.requests.post = _fake_iso_ok
+_a6y, _m6y = G.generate_speech("hi", "Aoede", agent_key="script",
+                               timeout=25)
+check("other agent still speaks after one agent's 429",
+      _a6y == b"ok-audio"
+      and _G6_iso == ["gemini-3.1-flash-tts-preview"])
+G.requests.post = _orig_post6
+G.reset_tts_cooldowns()
+
+
+# --- _tts_sync gate: no attempt, no counter, no error -----------
+for _m in G.TTS_MODELS:
+    G._TTS_COOLDOWN_UNTIL[("research", _m)] = 9999999999.0
+    G._TTS_LAST_429[("research", _m)] = {"at": 0, "retry_after": 60,
+                                         "kind": "rate-limit",
+                                         "detail": ""}
+_G6_t_calls = []
+_orig_post_f = G.requests.post
+
+
+def _fake_post_count(url, json=None, timeout=None):
+    _G6_t_calls.append(url)
+    return FakeResp(200, {})
+
+
+G.requests.post = _fake_post_count
+_mgr6 = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(), _FakeMember())))
+_failed_before = _mgr6._counters.get("tts_failed", 0)
+_r6f = _mgr6._tts_sync("hello", "Aoede", agent_key="research",
+                       timeout=25)
+check("_tts_sync skips when all models cooling (no HTTP, no tts_failed)",
+      _r6f is None and _G6_t_calls == []
+      and _mgr6._counters.get("tts_failed", 0) == _failed_before)
+check("status() publishes tts_quota_state + cooldowns + reconnect reason",
+      _mgr6.status().get("tts_quota_state") == "rate-limited"
+      and "gemini-3.1-flash-tts-preview" in
+      _mgr6.status().get("tts_cooldowns", {})
+      and _mgr6.status().get("last_reconnect_reason") == "")
+G.requests.post = _orig_post_f
+
+# The ack reconciler also makes no call while all models are cooling
+# (live: its 1/min retries kept tts_failed climbing with no turn).
+_mgr6b = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(), _FakeMember())),
+                      agent_key="research")
+_G6_r_calls = []
+G.requests.post = _fake_post_count
+_G6_t_calls.clear()
+_r6g = _mgr6b._reconcile_one_ack_clip()
+check("ack reconciler makes no call while all models cooling",
+      _r6g is False and _G6_t_calls == []
+      and "research" not in _mgr6b._ack_clips)
+G.requests.post = _orig_post_f
+G.reset_tts_cooldowns()
+
+
+# --- attribution: bot audio never counts as human_frames --------
+_sink6 = VC.ListenSink(allow_bot=lambda uid: True)
+VC.register_bot_user("research", 777)
+_frame6 = b"\x10\x27" * 1920
+_sink6._on_audio(_FakeUser(777, bot=False), _FakeData(_frame6))
+check("sink counts a known bot id as bot even with user.bot False",
+      _sink6.frames_bot == 1 and _sink6.frames_human == 0)
+_sink6._on_audio(_FakeUser(111, bot=False), _FakeData(_frame6))
+check("sink counts a real human as human",
+      _sink6.frames_human == 1 and _sink6.frames_bot == 1)
+VC._BOT_USER_IDS.discard(777)
+VC._BOT_USER_BY_KEY.pop("research", None)
+
+
+# --- speaking check: hub-heard gate -----------------------------
+_mgr6c = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(), _FakeMember())))
+_now6 = _time.time()
+VC.record_turn(111, 999, "hello boss", now=_now6)
+_mgr6c._silent_speaking_log[111] = [_now6 - 120, _now6 - 60]
+_mgr6c._speaking_at[(111, 999)] = (_now6, 0)
+_reconnect6 = []
+
+
+async def _fake_reconnect6(guild, reason, notify=False):
+    _reconnect6.append((reason, notify))
+    return True
+
+
+_mgr6c._full_reconnect = _fake_reconnect6
+_asyncio.run(_mgr6c._check_speaking_frames(111, 999, 0))
+check("speaking check skips reconnect when hub already heard user",
+      _reconnect6 == [])
+# Control: the hub never heard this user -> the reconnect fires,
+# and it is a human-facing escalation (notify=True).
+VC._RECENT_TURNS.clear()
+VC._TURNS_HEARD.clear()
+VC._SILENT_SPEAKING_CLAIMS.clear()
+_mgr6c._silent_speaking_log[111] = [_now6 - 120, _now6 - 60]
+_mgr6c._speaking_at[(111, 999)] = (_time.time(), 0)
+_mgr6c._silent_alert_at.clear()
+_asyncio.run(_mgr6c._check_speaking_frames(111, 999, 0))
+check("speaking check DOES reconnect when hub never heard the user",
+      len(_reconnect6) == 1 and _reconnect6[0][1] is True)
+
+
+# --- _full_reconnect notify gate --------------------------------
+_mgr6d = VC.VoiceChat(_FakeBot(_FakeGuild(_FakeChannel(), _FakeMember())))
+_posts6 = []
+
+
+async def _fake_post_err6(guild, text):
+    _posts6.append(text)
+    return True
+
+
+_mgr6d._post_voice_error = _fake_post_err6
+
+
+async def _fake_ensure6(guild):
+    return None
+
+
+_mgr6d.ensure_connected = _fake_ensure6
+_guild6 = _FakeGuild(_FakeChannel(), _FakeMember())
+_r6h1 = _asyncio.run(_mgr6d._full_reconnect(_guild6, "reader error"))
+check("watchdog reconnect does NOT post the lagalam line",
+      _r6h1 is True and _posts6 == []
+      and _mgr6d._last_reconnect_reason == "reader error")
+_mgr6d._last_full_reconnect_at.clear()
+_r6h2 = _asyncio.run(_mgr6d._full_reconnect(
+    _guild6, "speaking but zero frames (repeated)", notify=True))
+check("human-facing reconnect DOES post the lagalam line once",
+      _r6h2 is True and len(_posts6) == 1
+      and "lagalam" in _posts6[0])
+
+
+# --- bot-name greeting is conversational ------------------------
+# "Aigent, hello" has no Bangla/Banglish marker, so the English
+# branch answers — conversational, names the six agents, never the
+# picker prompt. A Banglish greeting gets the Banglish line.
+check("_greeting_reply('Aigent, hello') is conversational",
+      VC._greeting_reply("Aigent, hello") == "Hello boss! What can "
+      "I do for you? Call any agent by name — Research, Script, "
+      "Voice, Visual, Editor, or DM.")
+check("_greeting_reply Banglish greeting gets the Banglish line",
+      VC._greeting_reply("Aigent, kemon acho") == "Hello boss, ki "
+      "holo, bolo boss! Research, Script, Voice, Visual, Editor, "
+      "DM — kaake dakbe?")
+check("all-429 reply path never names a foreign voice",
+      all(v not in _r6.lower() for v in (
+          "tanishaa", "bashkar", "nabanita", "pradeep", "aarohi"))
+      and "cooling down" in _r6b)
+
+
+# --- new /health fields flow through keepalive ------------------
+import keepalive as _KA6
+_KA6.set_status(tts_last_429={"gemini-3.1-flash-tts-preview":
+                             {"cooling_down": True}},
+                tts_cooldowns={"gemini-3.1-flash-tts-preview": 3600},
+                tts_quota_state="daily-quota-exhausted",
+                last_reconnect_reason="reader error")
+check("keepalive publishes the Round 6 TTS + reconnect fields",
+      _KA6._status["tts_quota_state"] == "daily-quota-exhausted"
+      and _KA6._status["tts_cooldowns"] ==
+      {"gemini-3.1-flash-tts-preview": 3600}
+      and _KA6._status["last_reconnect_reason"] == "reader error")
 
 
 # ---------------------------------------------------------------- summary

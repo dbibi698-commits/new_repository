@@ -43,6 +43,11 @@ _status = {"voice_connected": False, "voice_channel": None, "mode": "limited",
            "acks_spoken": 0, "human_frames_received": 0,
            "bot_frames_received": 0, "last_turn": {},
            "tts_engine": "",
+           # ROUND 6 — per-model TTS 429/cooldown truth (gemini.py):
+           # which limit is hit (rate-limit vs daily-quota), how long
+           # each model stays cool, and the last reconnect reason.
+           "tts_last_429": {}, "tts_cooldowns": {},
+           "tts_quota_state": "ok", "last_reconnect_reason": "",
            "ack_clips_cached": 0,
            "receive_silent_speaking": 0,
            "last_voice_error": "", "last_voice_error_at": "",

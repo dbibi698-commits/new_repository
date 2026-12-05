@@ -60,7 +60,8 @@ try:
 except Exception:  # pragma: no cover
     _davey = None
 
-from gemini import GeminiError, generate_speech, generate_text, understand_voice
+from gemini import (GeminiError, generate_speech, generate_text,
+                    get_tts_status, tts_all_cooling_down, understand_voice)
 from jarvis_voices import shorten_for_speech
 from keepalive import set_status as set_health_status
 from personas import AGENTS, BY_KEY
@@ -220,6 +221,12 @@ def generate_text_retry(prompt, system, agent_key=None):
 
 _AGENT_MANAGERS = {}   # agent_key ("aigent"/"research"/...) -> VoiceChat
 _TURN_CLAIMS = {}      # guild_id -> (claimed_at_epoch, claimer_key)
+# Per-user "the hub heard this user" timestamps (ROUND 6): set when a
+# manager claims a turn for (guild, user) — i.e. that user's audio
+# reached a manager and is being processed. The guild-wide
+# _TURN_CLAIMS cannot serve this: it records ANY turn in the guild,
+# so one user's turn would suppress another user's deaf-escalation.
+_TURNS_HEARD = {}      # (guild_id, user_id) -> claimed_at_epoch
 _BOT_TURNS_ALLOWED = {}  # guild_id -> until_epoch (agent bots may speak)
 _BOT_USER_IDS = set()  # discord user ids of the agent bots
 _BOT_USER_BY_KEY = {}  # agent_key -> discord user id
@@ -381,6 +388,34 @@ def record_turn(guild_id, user_id, transcript, now=None):
         _RECENT_TURNS[key] = entries
     except Exception:
         pass
+
+
+def _hub_heard_user_recently(guild_id, user_id, seconds=60):
+    """True when the hub already heard THIS user recently.
+
+    A manager whose own sink missed the user's frames must not
+    conclude "deaf" and nuke its connection when ANOTHER manager
+    already heard the same user — the hub-level turn record (or an
+    in-flight turn claim) is the proof. Used by
+    _check_speaking_frames before escalating to a full reconnect
+    (live 2026-12-05: the user spoke once, Visual claimed the turn,
+    and a "lagalam" reconnect still fired for a manager whose own
+    sink had no frames). Per-USER only: a guild-wide claim would
+    let one user's turn suppress a different user's escalation.
+    Never raises.
+    """
+    try:
+        now = time.time()
+        key = (int(guild_id), int(user_id))
+        for epoch, _norm in _RECENT_TURNS.get(key, []):
+            if now - epoch < seconds:
+                return True
+        heard_at = _TURNS_HEARD.get(key)
+        if heard_at is not None and now - heard_at < seconds:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _is_junk_transcript(transcript):
@@ -1251,7 +1286,15 @@ class ListenSink:
         try:
             if user is None:
                 return
-            if getattr(user, "bot", False):
+            # Bot or not: the resolved user object is not the only
+            # truth — a stale SSRC map can hand us a bot's frames
+            # under a human-looking user. A known agent-bot id is
+            # ALWAYS a bot, even when user.bot is False, so bot audio
+            # can never inflate human_frames_received.
+            user_id = getattr(user, "id", None)
+            is_bot = bool(getattr(user, "bot", False)) or (
+                user_id in _BOT_USER_IDS)
+            if is_bot:
                 # Agent bots are ignored UNLESS a bot-turn window is open
                 # (crosstest / ambient talk) and this id is a known agent
                 # bot — otherwise one bot's speech would loop the others.
@@ -1266,7 +1309,7 @@ class ListenSink:
                 self.frames += 1
                 self.frames_by_user[user.id] = \
                     self.frames_by_user.get(user.id, 0) + 1
-                if getattr(user, "bot", False):
+                if is_bot:
                     self.frames_bot += 1
                 else:
                     self.frames_human += 1
@@ -2022,6 +2065,23 @@ class VoiceChat:
             counters[_key] = counters.get(_key, 0) + _value
         counters["ack_clips_cached"] = len(self._ack_clips)
         counters["tts_engine"] = self._tts_engine
+        # ROUND 6 — per-model 429/cooldown truth: which limit is hit
+        # (rate-limit vs daily-quota), how long each model stays cool,
+        # and the last reconnect reason (which manager reconnected is
+        # in the Render logs; the reason is here in /health).
+        try:
+            _tts = get_tts_status(getattr(self, "agent_key", None))
+            counters["tts_last_429"] = _tts["models"]
+            counters["tts_cooldowns"] = {
+                m: v["cooldown_remaining_seconds"]
+                for m, v in _tts["models"].items() if v["cooling_down"]}
+            counters["tts_quota_state"] = _tts["quota_state"]
+        except Exception:
+            counters["tts_last_429"] = {}
+            counters["tts_cooldowns"] = {}
+            counters["tts_quota_state"] = "unknown"
+        counters["last_reconnect_reason"] = getattr(
+            self, "_last_reconnect_reason", "")
         counters["listening"] = listening
         counters["audio_frames_received"] = self._frames_total()
         # Last audio frame received (any user) — 0 means never.
@@ -2317,8 +2377,20 @@ class VoiceChat:
         loop converges instead: one TTS call chain per minute, forever,
         until every clip is cached. One call a minute cannot 429 the
         project the way seven managers at boot did.
+
+        ROUND 6 — the loop start is staggered across managers (agent
+        index x 8s) so the seven loops do not fire in the same second,
+        and a minute where every model is cooling down costs nothing
+        (_tts_sync returns without an HTTP call or a tts_failed bump).
         """
-        await asyncio.sleep(60)
+        # Stagger: agent index x 8s (Aigent last) so the seven
+        # reconciler loops never align on the same second.
+        try:
+            _idx = ([a.key for a in AGENTS].index(self.agent_key)
+                    if self.agent_key else 6)
+        except ValueError:
+            _idx = 6
+        await asyncio.sleep(60 + _idx * 8)
         while True:
             try:
                 await asyncio.to_thread(self._reconcile_one_ack_clip)
@@ -2334,6 +2406,21 @@ class VoiceChat:
         one (best-effort: a slow endpoint must not stall the whole
         warm-up for minutes); live replies use the full 60s.
         """
+        # ROUND 6 — when every Gemini TTS model is cooling down after
+        # 429s, there is NO attempt to make: generate_speech would
+        # return instantly with "cooling down" for each model, and
+        # counting that as a tts_failed would pollute the counter
+        # (live 2026-12-05 the ack reconciler's 1/min retries kept
+        # tts_failed climbing with no user turn at all). The caller
+        # treats this exactly like a TTS failure (text fallback) —
+        # the /health tts_* fields say WHY (quota state + cooldowns).
+        try:
+            if tts_all_cooling_down(agent_key):
+                print("[voice] TTS skipped — all models cooling down "
+                      "(see /health tts_quota_state)")
+                return None
+        except Exception:
+            pass
         try:
             audio, reason = generate_speech(text, voice,
                                             agent_key=agent_key,
@@ -2983,8 +3070,10 @@ class VoiceChat:
                 self._silent_alert_at[key] = now
                 self._bump("receive_silent_speaking")
             self._set_error("speaking seen but zero audio frames")
-            print(f"[voice] SILENT-SPEAKING: user {user_id} in guild "
-                  f"{guild_id} spoke but no frames arrived")
+            print(f"[voice] SILENT-SPEAKING "
+                  f"[{getattr(self, 'agent_key', None) or 'aigent'}]: "
+                  f"user {user_id} in guild {guild_id} spoke but no "
+                  f"frames arrived")
             guild = self.bot.get_guild(guild_id) if self.bot else None
             if guild is None:
                 return
@@ -3014,10 +3103,20 @@ class VoiceChat:
             _no_dec_recent = bool(_no_dec and now - _no_dec < 300)
             if len(self._silent_speaking_log[guild_id]) >= 2 \
                     or _no_dec_recent:
+                # ROUND 6 — the hub may already have heard this user
+                # (another manager claimed the turn): a local sink
+                # with no frames is not proof the user is unheard,
+                # so a full reconnect here would be a false alarm.
+                if _hub_heard_user_recently(guild_id, user_id):
+                    print(f"[voice] silent-speaking but the hub "
+                          f"already heard user {user_id} — skipping "
+                          f"reconnect")
+                    return
                 await self._full_reconnect(
                     guild, "speaking but zero frames (repeated)"
                     if len(self._silent_speaking_log[guild_id]) >= 2
-                    else "human speaker has no DAVE decryptor")
+                    else "human speaker has no DAVE decryptor",
+                    notify=True)
             elif alert_due:
                 self.force_relisten(guild)
                 await self._post_voice_error(
@@ -3465,7 +3564,7 @@ class VoiceChat:
         except Exception as exc:
             print(f"[voice] dave reconcile error: {exc}")
 
-    async def _full_reconnect(self, guild, reason):
+    async def _full_reconnect(self, guild, reason, notify=False):
         """Drop the voice client entirely and join fresh.
 
         A sink re-attach keeps the same VoiceConnectionState (same WS,
@@ -3477,6 +3576,14 @@ class VoiceChat:
         session. Rate-limited to one per guild per 60s so a broken
         network cannot flap the bot in and out of voice.
         Returns True when a reconnect was attempted.
+
+        notify: only a HUMAN receive failure (the speaking check
+        escalating) posts the user-facing "lagalam" line. Watchdog-
+        internal reconnects (dead reader, dead WS, dying sink) log
+        loudly but stay silent in chat — the user cannot act on them
+        and the line reads as spam when the connection was fine
+        (live 2026-12-05: a "lagalam" post fired with no human
+        present and no silent-speaking event).
         """
         now = time.time()
         last = self._last_full_reconnect_at.get(guild.id, 0)
@@ -3484,7 +3591,10 @@ class VoiceChat:
             return False
         self._last_full_reconnect_at[guild.id] = now
         self._bump("full_reconnects")
-        print(f"[voice] FULL reconnect in {guild.name}: {reason}")
+        _key = getattr(self, "agent_key", None) or "aigent"
+        self._last_reconnect_reason = reason
+        print(f"[voice] FULL reconnect [{_key}] in {guild.name}: "
+              f"{reason}")
         self._set_error(f"full reconnect: {reason}")
         vc = self._vcs.pop(guild.id, None)
         # Keep WHO was heard before the sink is dropped (see
@@ -3504,6 +3614,10 @@ class VoiceChat:
         # at most once per guild per 5 minutes across ALL managers
         # (Round 5 — the per-manager 60s throttle let seven managers
         # post the same line seven times). Text only, never spoken.
+        # Only when notify (see docstring): a watchdog-internal
+        # reconnect is not a user-facing event.
+        if not notify:
+            return True
         try:
             await self._post_voice_error(
                 guild, "🔄 Voice connection-ta notun kore lagalam — "
@@ -3632,6 +3746,14 @@ class VoiceChat:
         # this turn — the other five managers drop it silently.
         if not self._claim_turn(guild_id):
             return
+        # Per-user "heard" proof for the silent-speaking gate: this
+        # user's audio reached the hub and is being processed, so a
+        # manager whose own sink missed the frames must not conclude
+        # the user is unheard and nuke its connection.
+        try:
+            _TURNS_HEARD[(int(guild_id), int(user_id))] = time.time()
+        except Exception:
+            pass
         try:
             transcript, gemini_agent = await asyncio.to_thread(
                 understand_voice, wav_bytes, _AGENT_LINES)

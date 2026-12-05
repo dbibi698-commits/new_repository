@@ -209,6 +209,13 @@ def aggregate_agent_status():
             "replies_spoken": 0,
             "acks_spoken": 0,
             "human_frames_received": 0,
+            # ROUND 6 — per-agent TTS + reconnect truth (the top-level
+            # counters are the Aigent manager's only; an agent whose
+            # TTS keeps failing was invisible in /health before this).
+            "tts_ok": 0,
+            "tts_failed": 0,
+            "full_reconnects": 0,
+            "last_reconnect_reason": "",
             "last_turn": {},
             "dave_session_ready": None,
             "dave_epoch": None,
@@ -231,11 +238,14 @@ def aggregate_agent_status():
             for field in ("audio_frames_received", "dave_decrypt_ok",
                           "dave_decrypt_fail", "turns_finalized",
                           "replies_spoken", "acks_spoken",
-                          "human_frames_received"):
+                          "human_frames_received", "tts_ok", "tts_failed",
+                          "full_reconnects"):
                 try:
                     entry[field] = int(status.get(field) or 0)
                 except (TypeError, ValueError):
                     entry[field] = 0
+            entry["last_reconnect_reason"] = (
+                status.get("last_reconnect_reason") or "")
             try:
                 entry["last_turn"] = dict(status.get("last_turn") or {})
             except (TypeError, ValueError):
