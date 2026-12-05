@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">JARVIS NOVA</string>
+    <string name="settings">Jarvis Settings</string>
+    <string name="accessibility_desc">JARVIS NOVA uses this to see the screen, tap, scroll, type and open apps on your command (voice or chat). Nothing is done without your instruction.</string>
+    <string name="shortcut_scan_pc_qr">Scan PC QR</string>
+    <string name="shortcut_scan_pc_qr_long">Pair PC — QR scan koro</string>
+    <string name="shortcut_scan_pc_qr_disabled">Jarvis khule abar try koro</string>
+</resources>
