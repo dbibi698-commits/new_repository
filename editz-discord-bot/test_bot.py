@@ -4632,6 +4632,364 @@ check("_tts_sync failure names the agent key (not the value)",
       _tts_mgr._counters["last_voice_error"])
 VC.generate_speech = _orig_vc_speech
 
+# ---------------------------------------------------------------- Round 4 — Jarvis voices (human-like)
+# User demand 2026-12-05: voices must be REAL human-like, using ALL
+# the voice types inside JARVIS. Chain (gemini.generate_speech):
+# Gemini TTS (agent's own Jarvis voice + own key) -> ElevenLabs
+# (OPTIONAL, env key only, never asked for) -> Edge TTS Bengali SSML
+# with human-like pauses -> device TTS (last resort). Spoken replies
+# stay short (3 sentences / 600 chars) via _speak.
+print("== round4 jarvis voices ==")
+import jarvis_voices as JV
+import elevenlabs_tts as EL
+import device_tts as DT
+
+for _el_env in ("ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID",
+                "ELEVENLABS_VOICE_ID_RESEARCH",
+                "ELEVENLABS_VOICE_ID_SCRIPT"):
+    os.environ.pop(_el_env, None)
+
+check("Jarvis Gemini voice set: all 29 prebuilt voices",
+      len(JV.GEMINI_VOICES) == 29
+      and len({n for n, _ in JV.GEMINI_VOICES}) == 29
+      and JV.is_valid_gemini_voice("Kore")
+      and JV.is_valid_gemini_voice("Zubenelgenubi")
+      and not JV.is_valid_gemini_voice("NotARealVoice")
+      and JV.gemini_voice_gender("Aoede") == "F"
+      and JV.gemini_voice_gender("Kore") == "M")
+check("6 agent defaults are the Jarvis voices (Kore/Aoede/...)",
+      JV.AGENT_VOICE == {"research": "Kore", "script": "Aoede",
+                         "voice": "Sulafat", "visual": "Leda",
+                         "editor": "Callirrhoe", "dm": "Zephyr"}
+      and len(set(JV.AGENT_VOICE.values())) == 6
+      and all(JV.is_valid_gemini_voice(v)
+              for v in JV.AGENT_VOICE.values())
+      and [a.voice for a in AGENTS] == [JV.AGENT_VOICE[a.key]
+                                        for a in AGENTS])
+check("Jarvis change-voice list is a subset of the 29",
+      len(JV.JARVIS_CHANGE_VOICES) == 12
+      and all(JV.is_valid_gemini_voice(v)
+              for v in JV.JARVIS_CHANGE_VOICES))
+check("Jarvis offline Piper voices include Bengali",
+      any(code == "bn" for code, _ in JV.PIPER_VOICES)
+      and len(JV.PIPER_VOICES) == 3)
+check("per-agent Jarvis prosody kept (pitch/rate per agent)",
+      JV.AGENT_PROSODY["voice"] == (1.3, 0.9)
+      and JV.AGENT_PROSODY["research"] == (1.1, 1.0)
+      and JV.AGENT_PROSODY["editor"] == (0.9, 1.0)
+      and len(JV.AGENT_PROSODY) == 6)
+
+_long_reply = ("Prothom kotha ta ekhane. Ditiyo kotha ta ekhane! "
+               "Tritiyo kotha? Choturtho kotha ta ekhane. "
+               "Pancham kotha ta ekhane.")
+check("shorten_for_speech keeps 1-3 sentences, drops the rest",
+      len(JV.split_sentences(JV.shorten_for_speech(_long_reply))) == 3
+      and "Choturtho" not in JV.shorten_for_speech(_long_reply)
+      and "Pancham" not in JV.shorten_for_speech(_long_reply)
+      and "Tritiyo kotha?" in JV.shorten_for_speech(_long_reply))
+check("shorten_for_speech strips markdown + emoji (never read aloud)",
+      "**" not in JV.shorten_for_speech(
+          "**Hello** boss, *kemon* acho? `code` [link](http://x).")
+      and "`" not in JV.shorten_for_speech("`code` word")
+      and "[" not in JV.shorten_for_speech("[link](http://x)")
+      and "http" not in JV.shorten_for_speech("[link](http://x)")
+      and "👋" not in JV.shorten_for_speech("Hi 👋 boss 🎉")
+      and JV.shorten_for_speech("Hi boss.") == "Hi boss.")
+check("shorten_for_speech caps a single long sentence at 600 chars",
+      len(JV.shorten_for_speech("a " * 350)) <= 600
+      and JV.shorten_for_speech("a " * 350).strip())
+
+_ssml = _edge_mod.ssml_for("Prothom kotha. Ditiyo kotha! Tritiyo?",
+                           "bn-IN-TanishaaNeural",
+                           rate="+0%", pitch="+0Hz")
+check("SSML has speak/voice/prosody + human pauses between sentences",
+      _ssml.startswith("<speak")
+      and 'name="bn-IN-TanishaaNeural"' in _ssml
+      and "<prosody" in _ssml
+      and '<break time="350ms"/>' in _ssml
+      and '<break time="450ms"/>' in _ssml
+      and 'xml:lang="bn-IN"' in _ssml)
+check("SSML follows the voice locale (bn-BD voice -> bn-BD lang)",
+      'xml:lang="bn-BD"' in _edge_mod.ssml_for(
+          "Hi.", "bn-BD-NabanitaNeural")
+      and 'xml:lang="bn-IN"' in _edge_mod.ssml_for(
+          "Hi.", "bn-IN-BashkarNeural"))
+check("SSML escapes markup, never speaks it",
+      "&lt;b&gt;" in _edge_mod.ssml_for(
+          "a <b> bold", "bn-IN-TanishaaNeural")
+      and "<b>" not in _edge_mod.ssml_for(
+          "a <b> bold", "bn-IN-TanishaaNeural"))
+check("SSML comma gets a short breath break",
+      '<break time="150ms"/>' in _edge_mod.ssml_for(
+          "Ek, dui, tin.", "bn-IN-TanishaaNeural"))
+check("each agent's Edge voice+prosody is distinct (6 sounds)",
+      len({_edge_mod.edge_voice_spec_for(k) for k in
+           ("research", "script", "voice", "visual", "editor",
+            "dm")}) == 6)
+check("SSML voice is Bengali for every agent (never mr-IN)",
+      all(_edge_mod.edge_voice_for(k).startswith("bn-")
+          for k in ("research", "script", "voice", "visual",
+                    "editor", "dm")))
+
+# edge_speak really sends SSML (mock the installed edge-tts package).
+import edge_tts as _edge_pkg
+
+
+class _FakeComm:
+    calls = []
+
+    def __init__(self, text, voice, **kwargs):
+        self.text = text
+        self.voice = voice
+        self.kwargs = kwargs
+        _FakeComm.calls.append((text, voice, kwargs))
+
+    async def stream(self):
+        yield {"type": "audio", "data": b"SSML-MP3"}
+
+
+_orig_comm = _edge_pkg.Communicate
+_FakeComm.calls.clear()
+_edge_pkg.Communicate = _FakeComm
+_ssml_audio, _ssml_reason = _edge_mod.edge_speak(
+    "Prothom kotha. Ditiyo kotha.", "bn-IN-TanishaaNeural",
+    rate="+0%", pitch="+0Hz")
+check("edge_speak sends SSML with breaks, prosody inside (no double "
+      "rate/pitch kwargs)",
+      _ssml_audio == b"SSML-MP3"
+      and _FakeComm.calls[0][0].startswith("<speak")
+      and '<break time="350ms"/>' in _FakeComm.calls[0][0]
+      and _FakeComm.calls[0][2] == {}
+      and _ssml_reason == "edge-tts:bn-IN-TanishaaNeural")
+
+
+class _FakeCommSsmlFail:
+    calls = []
+
+    def __init__(self, text, voice, **kwargs):
+        _FakeCommSsmlFail.calls.append((text, voice, kwargs))
+        if text.startswith("<speak"):
+            raise RuntimeError("ssml rejected")
+
+    async def stream(self):
+        yield {"type": "audio", "data": b"PLAIN-MP3"}
+
+
+_FakeCommSsmlFail.calls.clear()
+_edge_pkg.Communicate = _FakeCommSsmlFail
+_plain_audio, _plain_reason = _edge_mod.edge_speak(
+    "Prothom kotha. Ditiyo kotha.", "bn-IN-TanishaaNeural",
+    rate="+0%", pitch="+0Hz")
+check("SSML rejected -> plain text retried once (never silent)",
+      _plain_audio == b"PLAIN-MP3"
+      and len(_FakeCommSsmlFail.calls) == 2
+      and _FakeCommSsmlFail.calls[0][0].startswith("<speak")
+      and not _FakeCommSsmlFail.calls[1][0].startswith("<speak"))
+_edge_pkg.Communicate = _orig_comm
+
+# ElevenLabs: skipped cleanly with no key (no network call at all).
+check("ElevenLabs not configured with no key (all agents)",
+      not EL.is_configured()
+      and not any(EL.is_configured(k) for k in
+                  ("research", "script", "voice", "visual",
+                   "editor", "dm")))
+
+
+def _el_no_net(*args, **kwargs):
+    raise AssertionError("network must not be called")
+
+
+_orig_el_post = EL.requests.post
+EL.requests.post = _el_no_net
+try:
+    _el_res = EL.elevenlabs_speak("hi", agent_key="research")
+    _el_nocall = _el_res == (None, "elevenlabs: not configured (no key)")
+except AssertionError:
+    _el_nocall = False
+check("elevenlabs_speak returns not-configured without touching "
+      "network", _el_nocall)
+EL.requests.post = _orig_el_post
+
+# ElevenLabs request shape mirrors Jarvis (ElevenLabsTts.kt).
+os.environ["ELEVENLABS_API_KEY"] = "el-key-test"
+os.environ["ELEVENLABS_VOICE_ID"] = "el-voice-test"
+_el_seen = {}
+
+
+class _FakeElResp:
+    status_code = 200
+    content = b"EL-MP3"
+
+
+def _fake_el_post(url, headers=None, json=None, timeout=None):
+    _el_seen.update(url=url, headers=headers, json=json)
+    return _FakeElResp()
+
+
+EL.requests.post = _fake_el_post
+_el_audio, _el_reason = EL.elevenlabs_speak("Hello boss",
+                                            agent_key="research")
+check("ElevenLabs request mirrors Jarvis (multilingual_v2, "
+      "stability, voice id in URL)",
+      _el_audio == b"EL-MP3" and _el_reason == "elevenlabs"
+      and _el_seen["url"].endswith("/el-voice-test")
+      and _el_seen["headers"].get("xi-api-key") == "el-key-test"
+      and _el_seen["json"]["model_id"] == "eleven_multilingual_v2"
+      and _el_seen["json"]["voice_settings"] == {
+          "stability": 0.5, "similarity_boost": 0.75}
+      and "el-key-test" not in _el_reason)
+os.environ["ELEVENLABS_VOICE_ID_RESEARCH"] = "el-voice-research"
+check("per-agent ElevenLabs voice id overrides the shared one",
+      EL.voice_id_for("research") == "el-voice-research"
+      and EL.voice_id_for("script") == "el-voice-test")
+EL.requests.post = _orig_el_post
+os.environ.pop("ELEVENLABS_API_KEY", None)
+os.environ.pop("ELEVENLABS_VOICE_ID", None)
+os.environ.pop("ELEVENLABS_VOICE_ID_RESEARCH", None)
+
+# Device TTS: no local engine on this host -> clean report, no raise.
+_orig_py = sys.modules.get("pyttsx3")
+sys.modules["pyttsx3"] = None
+_orig_which = DT.shutil.which
+DT.shutil.which = lambda name: None
+check("device TTS reports no local engine cleanly (never raises)",
+      DT.device_tts_speak("hi", agent_key="research") == (
+          None, "device-tts: no local engine on this host"))
+if _orig_py is None:
+    sys.modules.pop("pyttsx3", None)
+else:
+    sys.modules["pyttsx3"] = _orig_py
+DT.shutil.which = _orig_which
+
+
+def _fake_which(name):
+    return "/usr/bin/espeak-ng" if name in ("espeak-ng", "espeak") \
+        else None
+
+
+def _fake_run(cmd, timeout=None, capture_output=None):
+    _w = cmd[cmd.index("-w") + 1]
+    with open(_w, "wb") as _f:
+        _f.write(b"RIFF-FAKE-WAV")
+
+    class _R:
+        returncode = 0
+
+    return _R()
+
+
+_orig_run = DT.subprocess.run
+DT.shutil.which = _fake_which
+DT.subprocess.run = _fake_run
+_dt_audio, _dt_reason = DT.device_tts_speak("hi boss",
+                                            agent_key="research")
+check("device TTS uses espeak when present (WAV bytes, engine named)",
+      _dt_audio == b"RIFF-FAKE-WAV" and _dt_reason == "device-tts:espeak")
+DT.subprocess.run = _orig_run
+DT.shutil.which = _orig_which
+
+# Full chain on all-429: every stage listed, in order, own key used.
+_orig_el_speak = G._elevenlabs_speak
+_orig_dev_speak = G._device_tts_speak
+_orig_edge3 = G._edge_speak
+G.requests.post = _fake_tts_all429
+G._edge_speak = _fake_edge_fail
+G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
+    None, "elevenlabs: not configured (no key)")
+G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
+    None, "device-tts: no local engine on this host")
+_a6, _r6 = G.generate_speech("hi", "Aoede", agent_key="script",
+                             timeout=25)
+check("429 chain lists every stage in order (Gemini -> ElevenLabs "
+      "-> Edge -> device)",
+      _a6 is None and _r6.count("429") == 6
+      and _r6.index("gemini-3.1-flash-tts-preview")
+      < _r6.index("elevenlabs: not configured")
+      < _r6.index("edge-tts")
+      < _r6.index("device-tts"))
+G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
+    b"EL-CHAIN", "elevenlabs")
+# The chain only calls ElevenLabs when it is configured — set the
+# env so the gate opens (the stub proves the chain routes to it).
+os.environ["ELEVENLABS_API_KEY"] = "el-key-test"
+os.environ["ELEVENLABS_VOICE_ID"] = "el-voice-test"
+_a7, _m7 = G.generate_speech("hi", "Aoede", agent_key="script",
+                             timeout=25)
+os.environ.pop("ELEVENLABS_API_KEY", None)
+os.environ.pop("ELEVENLABS_VOICE_ID", None)
+check("ElevenLabs speaks when Gemini 429s and a key is set",
+      _a7 == b"EL-CHAIN" and _m7 == "elevenlabs")
+G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
+    None, "elevenlabs: not configured (no key)")
+G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
+    b"DEV-WAV", "device-tts:espeak")
+_a8, _m8 = G.generate_speech("hi", "Aoede", agent_key="script",
+                             timeout=25)
+check("device TTS is the last resort when Gemini+ElevenLabs+Edge "
+      "all fail",
+      _a8 == b"DEV-WAV" and _m8 == "device-tts:espeak")
+G._elevenlabs_speak = _orig_el_speak
+G._device_tts_speak = _orig_dev_speak
+G._edge_speak = _orig_edge3
+G.requests.post = _orig_tts_post2
+
+# Chain still uses the agent's OWN Gemini key on every model.
+_tts_key_urls2 = []
+
+
+def _fake_tts_all429_keys(url, json=None, timeout=None):
+    _tts_key_urls2.append(url)
+    return FakeResp(429, {})
+
+
+os.environ["GEMINI_API_KEY_SCRIPT"] = "key-script-test"
+os.environ["GEMINI_API_KEY"] = "key-shared-test"
+G.requests.post = _fake_tts_all429_keys
+G._edge_speak = lambda text, voice, timeout=60, rate=None, \
+    pitch=None: (None, "edge-tts: disabled in test")
+G._elevenlabs_speak = lambda text, agent_key=None, timeout=60: (
+    None, "elevenlabs: not configured (no key)")
+G._device_tts_speak = lambda text, agent_key=None, timeout=30: (
+    None, "device-tts: no local engine on this host")
+G.generate_speech("hi", "Aoede", agent_key="script", timeout=25)
+check("chain uses the agent's OWN Gemini key on every model",
+      len(_tts_key_urls2) == 6
+      and all(u.endswith("key=key-script-test")
+              for u in _tts_key_urls2))
+G.requests.post = _orig_tts_post2
+G._edge_speak = _orig_edge3
+G._elevenlabs_speak = _orig_el_speak
+G._device_tts_speak = _orig_dev_speak
+os.environ.pop("GEMINI_API_KEY_SCRIPT", None)
+os.environ.pop("GEMINI_API_KEY", None)
+
+# _speak shortens a long reply to 3 sentences before any TTS call.
+_speak_seen = {}
+
+
+async def _fake_tts_cap(text, voice, agent_key=None):
+    _speak_seen["text"] = text
+    return b"CAP-AUDIO"
+
+
+async def _fake_play_cap(guild, audio, suffix=".mp3"):
+    _speak_seen["suffix"] = suffix
+    return True
+
+
+_tts_mgr._tts = _fake_tts_cap
+_tts_mgr._play_audio = _fake_play_cap
+_tts_mgr._tts_engine = ""
+_spoken = _asyncio.run(_tts_mgr._speak(object(), _long_reply, "Aoede",
+                                       agent_key="script"))
+check("_speak shortens long replies to 3 sentences before TTS",
+      _spoken is True
+      and len(JV.split_sentences(_speak_seen.get("text", ""))) == 3
+      and "Pancham" not in _speak_seen.get("text", "")
+      and _speak_seen.get("suffix") == ".mp3")
+del _tts_mgr._tts
+del _tts_mgr._play_audio
+
 # ---------------------------------------------------------------- snippet suites (social/Veo/image + videomaker)
 print("== snippet suites (subprocess) ==")
 import subprocess as _subprocess

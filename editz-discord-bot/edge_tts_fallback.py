@@ -11,10 +11,18 @@ is Microsoft's free read-aloud service: no key, no account, no quota
 that we have ever hit. It runs from Render with a plain websocket to
 speech.platform.bing.com.
 
-CHAIN: gemini.generate_speech tries the three Gemini TTS models first
-(per-agent key), and ONLY when all three fail does it call edge_speak.
-Gemini stays first, so it resumes automatically the moment its quota
-recovers — Edge is a fallback, not a replacement.
+CHAIN (Round 4): gemini.generate_speech tries, in order — (1) the
+three Gemini TTS models (per-agent key), (2) ElevenLabs when its key
++ voice id are set (optional, skipped cleanly otherwise), (3) Edge
+TTS here, (4) device TTS. Gemini stays first, so it resumes
+automatically the moment its quota recovers — Edge is a fallback,
+not a replacement.
+
+HUMAN-LIKE (Round 4): Edge synthesis now sends SSML (ssml_for) —
+natural 350ms pauses between sentences (450ms after ! / ?), short
+150ms breaths at commas, the agent's rate/pitch as SSML prosody.
+If Edge rejects the SSML, plain text is retried once with the same
+voice, so a malformed SSML can never silence an agent.
 
 VOICES: one distinct BENGALI Edge voice per agent (bn-IN / bn-BD
 only — NEVER a non-Bengali voice). The agents speak Bangla, so a
@@ -59,6 +67,57 @@ Unit tests mock the edge_tts module.
 
 import asyncio
 import threading
+
+from jarvis_voices import clean_speech_text, split_sentences
+
+
+def _escape_xml(text):
+    """Escape text for SSML (never speak raw markup)."""
+    return (text.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;"))
+
+
+def ssml_for(text, voice, rate=None, pitch=None):
+    """Human-like SSML for one utterance (pure function, never raises).
+
+    A flat TTS read sounds robotic; real humans pause. Sentences get
+    a 350ms break (450ms after ! / ? — excitement and questions hang
+    in the air a beat longer), commas get a short 150ms breath. The
+    voice's own rate/pitch ride inside <prosody> (never also passed
+    as Communicate kwargs — that would double-apply them). Markdown
+    and emoji are stripped first (clean_speech_text) so the voice
+    never reads asterisks aloud. xml:lang follows the voice's locale
+    (bn-IN vs bn-BD). Returns "" for empty text.
+    """
+    clean = clean_speech_text(text)
+    if not clean:
+        return ""
+    lang = "bn-BD" if voice.startswith("bn-BD") else "bn-IN"
+    sentences = split_sentences(clean)
+    body = []
+    for idx, sent in enumerate(sentences):
+        chunks = [_escape_xml(c.strip()) for c in sent.split(",")]
+        chunks = [c for c in chunks if c]
+        body.append('<break time="150ms"/>'.join(chunks))
+        if idx < len(sentences) - 1:
+            last = sent.strip()[-1:] if sent.strip() else ""
+            if last in ("!", "?"):
+                body.append('<break time="450ms"/>')
+            else:
+                body.append('<break time="350ms"/>')
+    inner = "".join(body)
+    attrs = []
+    if rate:
+        attrs.append('rate="%s"' % rate)
+    if pitch:
+        attrs.append('pitch="%s"' % pitch)
+    if attrs:
+        inner = '<prosody %s>%s</prosody>' % (" ".join(attrs), inner)
+    return ('<speak version="1.0" '
+            'xmlns="http://www.w3.org/2001/10/synthesis" '
+            'xml:lang="%s"><voice name="%s">%s</voice></speak>'
+            % (lang, voice, inner))
 
 # agent key -> (Edge voice, rate, pitch). ALL voices are Bengali
 # (bn-IN / bn-BD) — see the VOICES note above. Two voices are shared
@@ -114,14 +173,20 @@ def edge_voice_spec_for(agent_key=None, gemini_voice=None):
     return EDGE_VOICE_SPEC_BY_AGENT["research"]
 
 
-async def _synth_async(text, voice, rate=None, pitch=None):
-    """Collect the MP3 bytes for one utterance. Raises on failure."""
+async def _synth_async(text, voice, rate=None, pitch=None, ssml=False):
+    """Collect the MP3 bytes for one utterance. Raises on failure.
+
+    ssml=True: `text` is already SSML (built by ssml_for, prosody
+    inside it) — rate/pitch must NOT also be passed as Communicate
+    kwargs, or Edge would apply them twice.
+    """
     import edge_tts  # lazy: the bot still imports without the package
     kwargs = {}
-    if rate:
-        kwargs["rate"] = rate
-    if pitch:
-        kwargs["pitch"] = pitch
+    if not ssml:
+        if rate:
+            kwargs["rate"] = rate
+        if pitch:
+            kwargs["pitch"] = pitch
     comm = edge_tts.Communicate(text, voice, **kwargs)
     buf = bytearray()
     async for chunk in comm.stream():
@@ -130,19 +195,10 @@ async def _synth_async(text, voice, rate=None, pitch=None):
     return bytes(buf)
 
 
-def edge_speak(text, voice, timeout=60, rate=None, pitch=None):
-    """Synthesise `text` with Edge TTS. Returns (mp3_bytes|None, reason).
-
-    rate/pitch are Edge values ("+5%", "+6Hz") — used to distinguish
-    agents that share a Bengali voice. Runs the async client on a
-    worker thread with its own event loop, so it is safe to call from
-    any thread — including a thread that already has a running asyncio
-    loop (the voice path calls TTS from asyncio.to_thread workers).
-    Never raises; a timeout or any error returns (None, reason) so the
-    caller can fail loud.
-    """
-    if not text or not text.strip():
-        return None, "edge-tts: empty text"
+def _edge_synth(text, voice, timeout=60, rate=None, pitch=None,
+                ssml=False):
+    """One synthesis attempt on a worker thread. Returns
+    (mp3_bytes|None, reason). Never raises."""
     result = {}
 
     def _target():
@@ -150,7 +206,8 @@ def edge_speak(text, voice, timeout=60, rate=None, pitch=None):
             loop = asyncio.new_event_loop()
             try:
                 result["out"] = loop.run_until_complete(
-                    _synth_async(text, voice, rate=rate, pitch=pitch))
+                    _synth_async(text, voice, rate=rate, pitch=pitch,
+                                 ssml=ssml))
             finally:
                 loop.close()
         except Exception as exc:  # noqa: BLE001 — surfaced as reason
@@ -168,3 +225,36 @@ def edge_speak(text, voice, timeout=60, rate=None, pitch=None):
     if not out:
         return None, f"edge-tts:{voice}: no audio"
     return out, f"edge-tts:{voice}"
+
+
+def edge_speak(text, voice, timeout=60, rate=None, pitch=None,
+               ssml=True):
+    """Synthesise `text` with Edge TTS. Returns (mp3_bytes|None, reason).
+
+    Human-like first: the text is sent as SSML (ssml_for) with
+    natural pauses between sentences and the agent's rate/pitch as
+    prosody. If Edge rejects the SSML for any reason, plain text is
+    retried ONCE with the same voice/rate/pitch — a malformed SSML
+    must never silence an agent that plain text could have spoken.
+    Runs the async client on a worker thread with its own event loop,
+    so it is safe to call from any thread — including a thread that
+    already has a running asyncio loop (the voice path calls TTS from
+    asyncio.to_thread workers). Never raises; a timeout or any error
+    returns (None, reason) so the caller can fail loud.
+    """
+    if not text or not text.strip():
+        return None, "edge-tts: empty text"
+    if ssml:
+        ssml_text = ssml_for(text, voice, rate=rate, pitch=pitch)
+        if ssml_text:
+            audio, reason = _edge_synth(ssml_text, voice,
+                                        timeout=timeout, ssml=True)
+            if audio:
+                return audio, reason
+            plain_audio, plain_reason = _edge_synth(
+                text, voice, timeout=timeout, rate=rate, pitch=pitch)
+            if plain_audio:
+                return plain_audio, plain_reason
+            return None, "%s; plain retry: %s" % (reason, plain_reason)
+    return _edge_synth(text, voice, timeout=timeout, rate=rate,
+                       pitch=pitch)

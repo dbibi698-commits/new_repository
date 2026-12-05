@@ -7,9 +7,14 @@ Models (same as the Editz Agents Android app v1.1.0):
   Voice understand: gemini-3.5-flash-lite FIRST (fastest — speed matters
     for a live voice turn) -> fallback gemini-3.8-flash
   TTS:  gemini-3.1-flash-tts-preview -> gemini-2.5-flash-preview-tts ->
-    gemini-3.8-flash-tts -> Edge TTS (free, no key; fallback when the
-    shared-project Gemini TTS quota 429s on every model — see
-    generate_speech and edge_tts_fallback.py).
+    gemini-3.8-flash-tts -> ElevenLabs (OPTIONAL: only when
+    ELEVENLABS_API_KEY + a voice id are set; skipped cleanly
+    otherwise — never asked for) -> Edge TTS (free, no key, Bengali
+    SSML with human-like pauses; fallback when the shared-project
+    Gemini TTS quota 429s on every model — see generate_speech and
+    edge_tts_fallback.py) -> device TTS (local engine probe, last
+    resort — see device_tts.py). Full chain in generate_speech; the
+    per-agent Jarvis voice set lives in jarvis_voices.py.
 
 IMPORTANT: gemini-3.8-flash REJECTS temperature / top_p / top_k — the
 request body contains ONLY maxOutputTokens (plus responseModalities /
@@ -34,9 +39,12 @@ import time
 
 import requests
 
+from device_tts import device_tts_speak as _device_tts_speak
 from edge_tts_fallback import edge_speak as _edge_speak
 from edge_tts_fallback import edge_voice_for as _edge_voice_for
 from edge_tts_fallback import edge_voice_spec_for as _edge_voice_spec_for
+from elevenlabs_tts import elevenlabs_speak as _elevenlabs_speak
+from elevenlabs_tts import is_configured as _elevenlabs_configured
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 TEXT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
@@ -308,13 +316,26 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
             break  # 200 without audio — retrying the same model is futile
     # All three Gemini models failed — usually HTTP 429: the free-tier
     # TTS quota is per-PROJECT, and all six per-agent keys live in one
-    # project, so they exhaust together. Fall back to free Edge TTS
-    # (no key, no quota) so the bots can still speak; Gemini stays
-    # first in the chain, so it resumes automatically when its quota
-    # recovers. The Edge voice is the called agent's own mapped
-    # BENGALI voice (bn-IN/bn-BD only, with rate/pitch to distinguish
-    # the two shared voices) — never a Marathi/Hindi/English voice,
-    # which reads Bengali text as gibberish (live 2026-12-04).
+    # project, so they exhaust together. The chain continues in
+    # Jarvis's own order (Round 4):
+    #   (2) ElevenLabs — Jarvis's premium voice, OPTIONAL: only when
+    #       its env key + a voice id are set. Unconfigured means one
+    #       note in the reason and the chain moves on; the bot works
+    #       perfectly without it, and the user is never asked for a key.
+    if _elevenlabs_configured(agent_key):
+        audio, el_reason = _elevenlabs_speak(
+            text, agent_key=agent_key, timeout=timeout)
+        if audio:
+            return audio, "elevenlabs"
+        attempts.append(el_reason)
+    else:
+        attempts.append("elevenlabs: not configured (no key)")
+    #   (3) Edge TTS (free, no key) — the called agent's own mapped
+    #       BENGALI voice (bn-IN/bn-BD only, with rate/pitch to
+    #       distinguish the two shared voices) spoken as SSML with
+    #       human-like pauses (see edge_tts_fallback.ssml_for) —
+    #       never a Marathi/Hindi/English voice, which reads Bengali
+    #       text as gibberish (live 2026-12-04).
     edge_voice, edge_rate, edge_pitch = _edge_voice_spec_for(
         agent_key, voice)
     audio, edge_reason = _edge_speak(
@@ -323,6 +344,15 @@ def generate_speech(text, voice="Aoede", agent_key=None, timeout=TIMEOUT):
     if audio:
         return audio, f"edge-tts:{edge_voice}"
     attempts.append(edge_reason)
+    #   (4) Device TTS — the last resort (a local engine probe:
+    #       pyttsx3 / espeak). On Render no local engine exists, so
+    #       this returns instantly and the turn fails LOUD below with
+    #       the full chain reason; the caller posts the reply as text
+    #       instead of staying silent or speaking a canned line.
+    audio, dev_reason = _device_tts_speak(text, agent_key=agent_key)
+    if audio:
+        return audio, dev_reason
+    attempts.append(dev_reason)
     return None, "; ".join(attempts) if attempts else "TTS failed on all models"
 
 

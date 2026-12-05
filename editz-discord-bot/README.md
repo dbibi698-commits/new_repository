@@ -280,17 +280,23 @@ long-lived (revoke na korle).
   5-ta auto-post hoy (self-check soho); `!autopost off` kill-switch.
 - **Gemini key chara** agents reply dite parbe na — key boshanor age bot
   plainly bolbe key missing.
-- **Speaking — Gemini TTS + Edge TTS fallback:** prottek agent NIJER
-  Gemini key diye bole (3-ta model: 3.1-flash-tts-preview →
-  2.5-flash-preview-tts → 3.8-flash-tts). Kintu 6-ta key EKI Gemini
+- **Speaking — Jarvis voices, human-like (Round 4):** prottek agent NIJER
+  Jarvis voice-e bole (Research=Kore, Script=Aoede, Voice=Sulafat,
+  Visual=Leda, Editor=Callirrhoe, DM=Zephyr — 29-ta Gemini voice-er
+  moddhe theke), NIJER Gemini key diye (3-ta model: 3.1-flash-tts-preview →
+  2.5-flash-preview-tts → 3.8-flash-tts, prottek-ta 2-bar try). Kintu 6-ta key EKI Gemini
   project-e, tai free-tier TTS quota sesh hole 3-ta model-i ek sathe
-  429 dey — tokhon bot Edge TTS (Microsoft, free, key lage na) diye
-  bole, prottek agent NIJER Indian neural voice-e (Research=Neerja
-  en-IN, Script=Swara hi-IN, Voice=Tanishaa bn-IN, Visual=Sonia
-  en-GB, Editor=Nabanita bn-BD, DM=Aarohi mr-IN — sob neural, manush-er
-  moto shonay). Gemini quota fire ele bot nije theke Gemini-te fire
-  jay. `/health`-e `tts_engine` dekhay kon engine-e bolche, ar
-  `last_voice_error`-e kon model/key 429 diyeche lekha thake.
+  429 dey — tokhon chain cholte thake: (2) ElevenLabs (Jarvis-er premium
+  voice, SUDHU tokhon-i jokhon env-e key + voice id bosano ache — na
+  thakle cleanly skip, kokhono key chawa hoy na), (3) Edge TTS
+  (Microsoft, free, key lage na) — prottek agent NIJER Bengali neural
+  voice-e (bn-IN/bn-BD sudhu, kokhono mr-IN na), SSML-e manush-er moto
+  pause diye (sentence-er majhe 350ms, !/?-er pore 450ms, comma-te 150ms),
+  (4) device TTS (local engine, last resort). Bola reply choto rakha hoy
+  (max 3 sentence / 600 char) — full reply text-e post hoy. Gemini quota
+  fire ele bot nije theke Gemini-te fire jay. `/health`-e `tts_engine`
+  dekhay kon engine-e bolche, ar `last_voice_error`-e kon model/key 429
+  diyeche lekha thake.
 - **Per-agent alada account:** ekhon 6 agents-er NIJER Discord bot
   account ache (6-ta token, "Six agent bots" section dekho) — channel-e
   naam/avatar alada, ar voice-e 6-ta alada tile dekhabe. Text reply ekhono

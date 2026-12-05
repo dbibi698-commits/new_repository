@@ -61,6 +61,7 @@ except Exception:  # pragma: no cover
     _davey = None
 
 from gemini import GeminiError, generate_speech, generate_text, understand_voice
+from jarvis_voices import shorten_for_speech
 from keepalive import set_status as set_health_status
 from personas import AGENTS, BY_KEY
 from routing import clean_question, detect_agent
@@ -4047,14 +4048,27 @@ class VoiceChat:
                         pass
 
     async def _speak(self, guild, text, voice, agent_key=None):
-        """Speak `text` in `voice` on the guild's voice client."""
+        """Speak `text` in `voice` on the guild's voice client.
+
+        Spoken replies stay human-short: at most 3 sentences / 600
+        chars (jarvis_voices.shorten_for_speech) — a human answers in
+        a sentence or two, not a lecture. The FULL reply is already
+        posted as text, so nothing is lost. Device TTS returns WAV,
+        everything else MP3 — the suffix follows the engine that
+        spoke (self._tts_engine is set by _tts_sync).
+        """
+        if not text:
+            return False
+        text = shorten_for_speech(text)
         if not text:
             return False
         audio = await self._tts(text, voice, agent_key=agent_key)
         if not audio:
             print("[voice] TTS returned no audio")
             return False
-        played = await self._play_audio(guild, audio)
+        suffix = ".wav" if self._tts_engine.startswith("device-tts") \
+            else ".mp3"
+        played = await self._play_audio(guild, audio, suffix=suffix)
         if played:
             self._bump("replies_spoken")
         else:
